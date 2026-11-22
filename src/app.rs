@@ -38,8 +38,8 @@ use crate::domain::session::{
     ZoomMode as SessionZoomMode,
 };
 use crate::domain::settings::{
-    AppSettings, DEFAULT_WHEEL_SCROLL_SPEED_PERCENT, MAX_WHEEL_SCROLL_SPEED_PERCENT,
-    MIN_WHEEL_SCROLL_SPEED_PERCENT,
+    AppSettings, DEFAULT_WHEEL_SCROLL_SPEED_PERCENT, DefaultDisplayMode, DefaultZoomMode,
+    MAX_WHEEL_SCROLL_SPEED_PERCENT, MIN_WHEEL_SCROLL_SPEED_PERCENT,
 };
 use crate::domain::tabs::{
     OpenTabResult, RestoredTabEntry, SplitDirection, SplitGroupId, SplitSide, TabEntry, TabId,
@@ -921,7 +921,7 @@ impl PrototypeApp {
             Err(error) => (
                 AppSettings::default(),
                 Some(format!(
-                    "マウスホイール設定を読み込めませんでした。既定値を使用します。詳細: {error}"
+                    "アプリ設定を読み込めませんでした。既定値を使用します。詳細: {error}"
                 )),
             ),
         };
@@ -1199,6 +1199,7 @@ impl PrototypeApp {
     fn set_wheel_scroll_speed(&mut self, context: &egui::Context, percent: u16) {
         let settings = AppSettings {
             wheel_scroll_speed: percent,
+            ..self.settings.clone()
         };
         if let Err(error) = settings.validate() {
             self.error = Some(format!("マウスホイール設定が不正です。詳細: {error}"));
@@ -1282,6 +1283,30 @@ impl PrototypeApp {
             Ok(state) => state,
             Err(error) => DefaultAppState::Unavailable(error.to_string()),
         };
+    }
+
+    fn set_default_display_mode(&mut self, mode: DefaultDisplayMode) {
+        if self.settings.default_display_mode == mode {
+            return;
+        }
+        self.settings.default_display_mode = mode;
+        if let Err(error) = self.settings_store.save(&self.settings) {
+            self.error = Some(format!(
+                "表示の既定設定を保存できませんでした。詳細: {error}"
+            ));
+        }
+    }
+
+    fn set_default_zoom_mode(&mut self, mode: DefaultZoomMode) {
+        if self.settings.default_zoom_mode == mode {
+            return;
+        }
+        self.settings.default_zoom_mode = mode;
+        if let Err(error) = self.settings_store.save(&self.settings) {
+            self.error = Some(format!(
+                "表示の既定設定を保存できませんでした。詳細: {error}"
+            ));
+        }
     }
 
     fn open_document(&mut self, path: PathBuf) {
@@ -1852,11 +1877,13 @@ impl PrototypeApp {
                     .checked_add(1)
                     .expect("document IDs cannot exhaust u64");
                 let activity_sequence = self.next_activity_sequence();
-                let mut document = DocumentTab::new(
+                let mut document = DocumentTab::new_with_defaults(
                     document_id,
                     canonical_path,
                     activity_sequence,
                     restored_view,
+                    self.settings.default_display_mode.into(),
+                    self.settings.default_zoom_mode.into(),
                 );
                 document.restoring_from_session = restoring_from_session;
                 self.documents.push(document);
@@ -3777,17 +3804,14 @@ impl PrototypeApp {
         let mut copy_requested = false;
         let mut highlight_requested = false;
         let mut undo_requested = false;
+        let mut default_zoom_mode_change = self.settings.default_zoom_mode;
+        let mut default_display_mode_change = self.settings.default_display_mode;
         let mut wheel_speed_change = None;
         #[cfg(windows)]
         let mut default_apps_requested = false;
-
         egui::Panel::top("menu-bar").show(root_ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
-                let file_menu = ui.menu_button("ファイル", |ui| {
-                    #[cfg(windows)]
-                    if !self.default_apps_menu_open {
-                        self.refresh_default_apps_state();
-                    }
+                ui.menu_button("ファイル", |ui| {
                     if ui.button("PDFを開く…").clicked() {
                         open_requested = true;
                         ui.close();
@@ -3807,8 +3831,6 @@ impl PrototypeApp {
                         print_requested = true;
                         ui.close();
                     }
-                    #[cfg(windows)]
-                    ui.checkbox(&mut self.auto_rotate_print, "印刷時に用紙の向きを自動回転");
                     ui.separator();
                     if ui
                         .add_enabled(
@@ -3842,31 +3864,12 @@ impl PrototypeApp {
                         restore_closed_requested = true;
                         ui.close();
                     }
-                    ui.checkbox(&mut self.restore_enabled, "前回のセッションを復元");
-                    #[cfg(windows)]
-                    {
-                        if let DefaultAppState::Unavailable(error) = &self.default_apps_state {
-                            ui.label("既定のPDFアプリ状態を確認できませんでした。");
-                            ui.label(error);
-                        }
-                        let (label, enabled) = default_app_menu_item(&self.default_apps_state);
-                        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
-                            default_apps_requested = true;
-                            ui.close();
-                        }
-                    }
                     ui.separator();
                     if ui.button("終了").clicked() {
                         exit_requested = true;
                         ui.close();
                     }
                 });
-                #[cfg(windows)]
-                {
-                    self.default_apps_menu_open = file_menu.inner.is_some();
-                }
-                #[cfg(not(windows))]
-                let _ = file_menu;
                 ui.menu_button("編集", |ui| {
                     if ui
                         .add_enabled(self.can_undo(), egui::Button::new("元に戻す    Ctrl+Z"))
@@ -3937,6 +3940,39 @@ impl PrototypeApp {
                             ui.close();
                         }
                     }
+                });
+                let settings_menu = ui.menu_button("設定", |ui| {
+                    #[cfg(windows)]
+                    if !self.default_apps_menu_open {
+                        self.refresh_default_apps_state();
+                    }
+                    ui.label("新規PDFの既定表示");
+                    ui.horizontal(|ui| {
+                        ui.label("倍率");
+                        ui.radio_value(
+                            &mut default_zoom_mode_change,
+                            DefaultZoomMode::FitWidth,
+                            "幅に合わせる",
+                        );
+                        ui.radio_value(
+                            &mut default_zoom_mode_change,
+                            DefaultZoomMode::FitPage,
+                            "ページ全体",
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("表示方式");
+                        ui.radio_value(
+                            &mut default_display_mode_change,
+                            DefaultDisplayMode::Continuous,
+                            "連続表示",
+                        );
+                        ui.radio_value(
+                            &mut default_display_mode_change,
+                            DefaultDisplayMode::SinglePage,
+                            "単一ページ表示",
+                        );
+                    });
                     ui.separator();
                     let mut wheel_scroll_speed = self.settings.wheel_scroll_speed;
                     if ui
@@ -3958,7 +3994,29 @@ impl PrototypeApp {
                         wheel_speed_change = Some(DEFAULT_WHEEL_SCROLL_SPEED_PERCENT);
                         ui.close();
                     }
+                    ui.separator();
+                    ui.checkbox(&mut self.restore_enabled, "前回のセッションを復元");
+                    #[cfg(windows)]
+                    {
+                        ui.separator();
+                        ui.checkbox(&mut self.auto_rotate_print, "印刷時に用紙の向きを自動回転");
+                        if let DefaultAppState::Unavailable(error) = &self.default_apps_state {
+                            ui.label("既定のPDFアプリ状態を確認できませんでした。");
+                            ui.label(error);
+                        }
+                        let (label, enabled) = default_app_menu_item(&self.default_apps_state);
+                        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                            default_apps_requested = true;
+                            ui.close();
+                        }
+                    }
                 });
+                #[cfg(windows)]
+                {
+                    self.default_apps_menu_open = settings_menu.inner.is_some();
+                }
+                #[cfg(not(windows))]
+                let _ = settings_menu;
                 ui.menu_button("ヘルプ", |ui| {
                     if ui.button("LunaPDFについて").clicked() {
                         about_requested = true;
@@ -4008,6 +4066,8 @@ impl PrototypeApp {
         if undo_requested {
             self.undo();
         }
+        self.set_default_zoom_mode(default_zoom_mode_change);
+        self.set_default_display_mode(default_display_mode_change);
         if let Some(percent) = wheel_speed_change {
             self.set_wheel_scroll_speed(root_ui.ctx(), percent);
         }
@@ -6049,11 +6109,30 @@ impl SessionRestoreProgress {
 }
 
 impl DocumentTab {
+    #[cfg(test)]
     fn new(
         document_id: u64,
         path: PathBuf,
         last_selected_sequence: u64,
         restored_view: Option<SessionView>,
+    ) -> Self {
+        Self::new_with_defaults(
+            document_id,
+            path,
+            last_selected_sequence,
+            restored_view,
+            DisplayMode::Continuous,
+            ZoomMode::FitWidth,
+        )
+    }
+
+    fn new_with_defaults(
+        document_id: u64,
+        path: PathBuf,
+        last_selected_sequence: u64,
+        restored_view: Option<SessionView>,
+        default_display_mode: DisplayMode,
+        default_zoom_mode: ZoomMode,
     ) -> Self {
         let restoring_from_session = restored_view.is_some();
         Self {
@@ -6098,7 +6177,10 @@ impl DocumentTab {
             search: SearchState::default(),
             page_input: "1".to_owned(),
             page_input_error: None,
-            view: restored_view.map_or_else(ViewState::new, ViewState::from_session),
+            view: restored_view.map_or_else(
+                || ViewState::with_defaults(default_display_mode, default_zoom_mode),
+                ViewState::from_session,
+            ),
             #[cfg(debug_assertions)]
             render_performance: RenderPerformance::default(),
             #[cfg(debug_assertions)]

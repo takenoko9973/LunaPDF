@@ -1,4 +1,5 @@
 use super::*;
+use crate::domain::settings::{DefaultDisplayMode, DefaultZoomMode};
 
 #[derive(Clone, Copy)]
 pub(super) struct NavigationArrow {
@@ -109,11 +110,29 @@ pub(super) enum DisplayMode {
     SinglePage,
 }
 
+impl From<DefaultDisplayMode> for DisplayMode {
+    fn from(mode: DefaultDisplayMode) -> Self {
+        match mode {
+            DefaultDisplayMode::Continuous => Self::Continuous,
+            DefaultDisplayMode::SinglePage => Self::SinglePage,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum ZoomMode {
     Fixed,
     FitWidth,
     FitPage,
+}
+
+impl From<DefaultZoomMode> for ZoomMode {
+    fn from(mode: DefaultZoomMode) -> Self {
+        match mode {
+            DefaultZoomMode::FitWidth => Self::FitWidth,
+            DefaultZoomMode::FitPage => Self::FitPage,
+        }
+    }
 }
 
 pub(super) struct ViewState {
@@ -453,12 +472,16 @@ impl ViewState {
     }
 
     pub(super) fn new() -> Self {
+        Self::with_defaults(DisplayMode::Continuous, ZoomMode::FitWidth)
+    }
+
+    pub(super) fn with_defaults(display_mode: DisplayMode, zoom_mode: ZoomMode) -> Self {
         Self {
-            display_mode: DisplayMode::Continuous,
-            zoom_mode: ZoomMode::FitWidth,
+            display_mode,
+            zoom_mode,
             zoom: 1.0,
             current_page: 0,
-            scroll_to_page: Some(0),
+            scroll_to_page: (display_mode == DisplayMode::Continuous).then_some(0),
             center_anchor: None,
             restore_anchor: None,
             single_center_anchor: None,

@@ -40,7 +40,7 @@ Windows インストーラーは PDF の「プログラムから開く」候補�
 
 **状態：実装確認**
 
-表示方式は連続表示と単ページ表示を切り替えられる。新しい文書は連続表示・幅に合わせる倍率から始まる。ページ番号欄には1から始まる文書内の整数を入力でき、範囲外や整数でない入力はエラーとして扱う。表示方式を切り替えると、現在のページとページ内のおおよその表示位置を引き継ぐ。
+表示方式は連続表示と単ページ表示を切り替えられる。新しく開く文書（ファイルを開く操作、ドラッグ＆ドロップ、起動引数、外部プロセスからのオープン要求）の初期表示方式（連続表示／単一ページ表示）と初期倍率モード（幅に合わせる／ページ全体）は「設定」メニューで変更でき、初期既定値は連続表示・幅に合わせる倍率である。既定設定を変更しても開いているタブの表示は変わらず、セッション復元と閉じたタブの復元では保存済みの表示方式と倍率を優先する。ページ番号欄には1から始まる文書内の整数を入力でき、範囲外や整数でない入力はエラーとして扱う。表示方式を切り替えると、現在のページとページ内のおおよその表示位置を引き継ぐ。
 
 倍率には固定倍率、幅に合わせる表示、ページ全体を合わせる表示がある。ページ全体に合わせる倍率はウィンドウ寸法に応じて再計算する。PageUp / PageDown は検索欄、ページ番号欄、注釈コメント欄などのテキスト入力にフォーカスがない場合に、前後のページへ移動する。文書の先頭・末尾を越えない。
 
@@ -48,9 +48,9 @@ Windows インストーラーは PDF の「プログラムから開く」候補�
 
 修飾キーなしの矢印キーは、連続表示と単ページ表示で同じ規則を使う。←／→ は現在ページの表示幅、↑／↓ は表示高さを実際のviewportと比較し、縦横を独立して判定する。操作軸で収まる場合は押下と所有したOSキーリピートごとに前後1ページへ移動する。大きい場合はページ内をスクロールし、長押しで端に到達したら停止する。押し始めから端であれば1ページだけ移動し、同じ長押しでは移動先のページ内だけをスクロールする。端を越えてページを移動するには、離して押し直す。遷移先は → なら左端、← なら右端、↓ なら上端、↑ なら下端から表示し、直交軸の位置は可能な限り維持する。先頭・末尾を越えない。入力欄、IME、メニュー、モーダルなどを優先し、分割表示ではフォーカス中のPDFだけを操作する。所有状態が切れた後のrepeatは操作に使わない。連続表示の矢印選択ページは通常の再描画で保持し、別の表示位置操作で既存のページ判定へ戻る。詳細と合成入力テストの記録は [keyboard-navigation.md](keyboard-navigation.md) を参照。実機のGUI／OS入力は未検証である。
 
-確認箇所：[src/app/navigation.rs](../../src/app/navigation.rs) の DisplayMode、ZoomMode、ViewState、ArrowNavigationState、single_page_wheel_steps、[src/app.rs](../../src/app.rs) の handle_shortcuts、handle_arrow_navigation、move_page、update_fit_zoom、continuous_view、single_page_view、active_text_input_id。
+確認箇所：[src/app/navigation.rs](../../src/app/navigation.rs) の DisplayMode、ZoomMode、ViewState、ViewState::with_defaults、ArrowNavigationState、single_page_wheel_steps、[src/app.rs](../../src/app.rs) の handle_shortcuts、handle_arrow_navigation、move_page、update_fit_zoom、continuous_view、single_page_view、active_text_input_id、set_default_display_mode、set_default_zoom_mode、DocumentTab::new_with_defaults。
 
-既存テスト宣言：[src/app/tests.rs](../../src/app/tests.rs) の page_input_accepts_only_one_based_in_range_numbers、display_mode_roundtrip_preserves_page_and_normalized_position、fit_page_zoom_recalculates_after_window_resize、single_page_view_line_wheel_navigates_pages_and_respects_boundaries、single_page_wheel_ignores_control_horizontal_and_outside_input、single_page_wheel_does_not_cross_document_boundaries。
+既存テスト宣言：[src/app/tests.rs](../../src/app/tests.rs) の page_input_accepts_only_one_based_in_range_numbers、display_mode_roundtrip_preserves_page_and_normalized_position、fit_page_zoom_recalculates_after_window_resize、single_page_view_line_wheel_navigates_pages_and_respects_boundaries、single_page_wheel_ignores_control_horizontal_and_outside_input、single_page_wheel_does_not_cross_document_boundaries、display_defaults_apply_to_each_new_document_without_changing_existing_tabs、restored_and_reopened_documents_use_saved_views_over_display_defaults。
 
 ## 5. マウス操作、パン、自動スクロール
 
@@ -60,7 +60,7 @@ Windows インストーラーは PDF の「プログラムから開く」候補�
 
 PDF の空白部分またはページ外の背景を左ドラッグすると、縦横両方向に表示位置をパンできる。ページ上の文字をドラッグした場合はテキスト選択が優先される。連続表示ではビュー上の中クリックで自動スクロールを開始し、ポインターの位置を動かして方向と速度を変える。別のマウスボタン、Escape、ウィンドウのフォーカス喪失で停止する。単ページ表示では自動スクロールを開始しない。
 
-ホイール速度設定は初期値 100%、範囲 25% から 300% で、変更はセッションとは別の設定ファイルへ保存する。
+ホイール速度設定は「設定」メニューから変更でき、初期値 100%、範囲 25% から 300%（既定値に戻す操作を含む）で、変更はセッションとは別の設定ファイルへ保存する。
 
 確認箇所：[src/app/navigation.rs](../../src/app/navigation.rs) の update_autoscroll、autoscroll_velocity、[src/ui/viewport.rs](../../src/ui/viewport.rs) の PageViewport、[src/app.rs](../../src/app.rs) の set_wheel_scroll_speed、continuous_view、single_page_view、[src/domain/settings.rs](../../src/domain/settings.rs) の AppSettings。
 
@@ -108,23 +108,27 @@ PDF 上のテキスト範囲を選択してコピーし、選択範囲からハ�
 
 前回のセッション復元は利用者が有効・無効を選ぶ。セッションにはタブのパスと順序、選択中のタブ、分割の方向・比率・フォーカス、ページ位置、表示方式、ズーム、サイドバーの開閉と選択項目、最近使った注釈色を保存する。復元できない文書があっても、保存時の全タブを必ず開けることを保証しない。
 
-Windows のセッションファイルは %APPDATA%\LunaPDF\session.json、Linux では絶対パスの XDG_CONFIG_HOME があればその lunapdf/session.json、なければ $HOME/.config/lunapdf/session.json に置く。設定ファイルはセッションと同じ場所の settings.json で、現在保存する設定はホイールのスクロール速度である。macOS 等の他 OS はセッション保存の実装対象外である。
+Windows のセッションファイルは %APPDATA%\LunaPDF\session.json、Linux では絶対パスの XDG_CONFIG_HOME があればその lunapdf/session.json、なければ $HOME/.config/lunapdf/session.json に置く。設定ファイルの settings.json は、セッションファイルと同じディレクトリに置く。macOS 等の他 OS はセッション保存の実装対象外である。
 
-確認箇所：[src/domain/session.rs](../../src/domain/session.rs) の SessionState、SessionLayout、SessionView、[src/persistence/session_store.rs](../../src/persistence/session_store.rs) の SessionStore、config_path_for_current_user、[src/persistence/settings_store.rs](../../src/persistence/settings_store.rs) の SettingsStore、[src/domain/settings.rs](../../src/domain/settings.rs) の AppSettings。
+メニューバーの「設定」メニューから、新規 PDF の既定表示方式・既定倍率モード、マウスホイールのスクロール速度、「前回のセッションを復元」、および Windows 専用の設定項目（印刷時の自動回転・既定の PDF アプリ設定）を操作できる。「前回のセッションを復元」の保存先は引き続き `session.json` である。
 
-既存テスト宣言：[src/app/tests.rs](../../src/app/tests.rs) の startup_restores_shared_order_split_focus_direction_and_ratio、wheel_settings_store_defaults_round_trips_and_stays_separate_from_session、startup_applies_loaded_wheel_speed_and_ui_changes_apply_and_persist_immediately。
+`settings.json` には、ホイールのスクロール速度に加え、新規 PDF の既定表示方式（`default_display_mode`）と既定倍率モード（`default_zoom_mode`）を保存する。ホイール速度だけを記録した既存ファイルも読み込める。設定項目が未指定の場合は、その項目の既定値を使う。
+
+確認箇所：[src/domain/session.rs](../../src/domain/session.rs) の SessionState、SessionLayout、SessionView、[src/persistence/session_store.rs](../../src/persistence/session_store.rs) の SessionStore、config_path_for_current_user、[src/persistence/settings_store.rs](../../src/persistence/settings_store.rs) の SettingsStore、[src/domain/settings.rs](../../src/domain/settings.rs) の AppSettings、DefaultDisplayMode、DefaultZoomMode、[src/app.rs](../../src/app.rs) の menu_bar、set_wheel_scroll_speed、set_default_display_mode、set_default_zoom_mode。
+
+既存テスト宣言：[src/domain/settings.rs](../../src/domain/settings.rs) の default_settings_use_continuous_fit_width_and_normal_wheel_speed、settings_round_trip_all_fields、legacy_settings_use_default_view_modes、settings_reject_fixed_default_zoom_and_unknown_fields、[src/app/tests.rs](../../src/app/tests.rs) の startup_restores_shared_order_split_focus_direction_and_ratio、wheel_settings_store_defaults_round_trips_and_stays_separate_from_session、startup_applies_loaded_wheel_speed_and_ui_changes_apply_and_persist_immediately、settings_updates_persist_immediately_without_overwriting_other_values。
 
 ## 10. 印刷、エラー、バージョン表示
 
 **状態：実装確認**
 
-印刷は Windows のみ対応する。印刷時は Windows の印刷ダイアログで対象ページを指定し、プリンタードライバーへ出力する。ページごとの用紙向きを自動回転する設定がある。Windows 以外では印刷を開始せず、非対応のエラーを表示する。レイアウト計算のテストは、物理プリンターでの出力を確認するものではない。
+印刷は Windows のみ対応する。印刷時は Windows の印刷ダイアログで対象ページを指定し、プリンタードライバーへ出力する。ページごとの用紙向きを自動回転する設定および Windows の既定の PDF アプリ設定は「設定」メニューから操作できる。Windows 以外では印刷を開始せず、非対応のエラーを表示する。レイアウト計算のテストは、物理プリンターでの出力を確認するものではない。
 
 アプリケーション、選択中の文書、ページ番号入力、外部変更の競合などに対するエラーは画面上部に表示する。エラー要約に操作案内を添え、必要に応じて詳細も表示する。閉じる操作は各エラー状態を個別に扱う。
 
 「LunaPDF について」には、Cargo の package version を使ってバージョンを表示する。現在の確認対象では 0.2.1 である。
 
-確認箇所：[src/app.rs](../../src/app.rs) の can_print、print、error_banner、document_failure_message、About 表示、[src/pdf/windows_print.rs](../../src/pdf/windows_print.rs) の show_print_dialog、print_selected_pages、[src/pdf/print_layout.rs](../../src/pdf/print_layout.rs)。配布物の version は Cargo package metadata から参照する。
+確認箇所：[src/app.rs](../../src/app.rs) の can_print、print、error_banner、document_failure_message、About 表示、menu_bar、[src/pdf/windows_print.rs](../../src/pdf/windows_print.rs) の show_print_dialog、print_selected_pages、[src/pdf/print_layout.rs](../../src/pdf/print_layout.rs)。配布物の version は Cargo package metadata から参照する。
 
 既存テスト宣言：[src/pdf/print_layout.rs](../../src/pdf/print_layout.rs) の page_is_centered_and_preserves_aspect_ratio、mixed_pages_get_independent_orientation_and_content_plans、auto_disabled_keeps_current_orientation_and_zero_rotation、[src/app/tests.rs](../../src/app/tests.rs) の worker_errors_have_japanese_guidance_and_keep_diagnostic_detail、error_banner_dismisses_app_and_active_document_errors_independently。印刷ダイアログ、OS、実プリンターでの受入確認は今回行っていない。
 

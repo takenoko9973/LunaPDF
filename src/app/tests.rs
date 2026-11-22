@@ -6547,6 +6547,7 @@ fn wheel_settings_store_defaults_round_trips_and_stays_separate_from_session() {
 
     let settings = AppSettings {
         wheel_scroll_speed: 175,
+        ..AppSettings::default()
     };
     store.save(&settings).unwrap();
     assert_eq!(store.load().unwrap(), settings);
@@ -6590,6 +6591,7 @@ fn startup_applies_loaded_wheel_speed_and_ui_changes_apply_and_persist_immediate
     SettingsStore::new(settings_path.clone())
         .save(&AppSettings {
             wheel_scroll_speed: 50,
+            ..AppSettings::default()
         })
         .unwrap();
 
@@ -6628,6 +6630,110 @@ fn startup_applies_loaded_wheel_speed_and_ui_changes_apply_and_persist_immediate
     );
 }
 
+#[test]
+fn settings_updates_persist_immediately_without_overwriting_other_values() {
+    use crate::domain::settings::{AppSettings, DefaultDisplayMode, DefaultZoomMode};
+    use crate::persistence::settings_store::SettingsStore;
+
+    let (directory, context, mut app) = app_with_wheel_speed(100);
+    let store = SettingsStore::new(directory.path().join("settings.json"));
+    let mut expected = AppSettings::default();
+
+    app.set_default_display_mode(DefaultDisplayMode::SinglePage);
+    expected.default_display_mode = DefaultDisplayMode::SinglePage;
+    assert_eq!(store.load().unwrap(), expected);
+
+    app.set_default_zoom_mode(DefaultZoomMode::FitPage);
+    expected.default_zoom_mode = DefaultZoomMode::FitPage;
+    assert_eq!(store.load().unwrap(), expected);
+
+    app.set_wheel_scroll_speed(&context, 175);
+    expected.wheel_scroll_speed = 175;
+    assert_eq!(app.settings, expected);
+    assert_eq!(store.load().unwrap(), expected);
+}
+
+#[test]
+fn display_defaults_apply_to_each_new_document_without_changing_existing_tabs() {
+    use crate::domain::settings::{DefaultDisplayMode, DefaultZoomMode};
+
+    let (directory, _context, mut app) = app_with_wheel_speed(100);
+    let first_path = directory.path().join("first.pdf");
+    let second_path = directory.path().join("second.pdf");
+    write_blank_pdf(&first_path);
+    write_blank_pdf(&second_path);
+
+    app.set_default_display_mode(DefaultDisplayMode::SinglePage);
+    app.set_default_zoom_mode(DefaultZoomMode::FitPage);
+    app.open_document(first_path);
+    finish_async_document_open(&mut app);
+
+    let first_view = &app.documents[0].view;
+    assert_eq!(first_view.display_mode, DisplayMode::SinglePage);
+    assert_eq!(first_view.zoom_mode, ZoomMode::FitPage);
+    assert_eq!(first_view.scroll_to_page, None);
+
+    app.set_default_display_mode(DefaultDisplayMode::Continuous);
+    app.set_default_zoom_mode(DefaultZoomMode::FitWidth);
+
+    let first_view = &app.documents[0].view;
+    assert_eq!(first_view.display_mode, DisplayMode::SinglePage);
+    assert_eq!(first_view.zoom_mode, ZoomMode::FitPage);
+
+    app.open_document(second_path);
+    finish_async_document_opens(&mut app);
+
+    let second_view = &app.documents[1].view;
+    assert_eq!(second_view.display_mode, DisplayMode::Continuous);
+    assert_eq!(second_view.zoom_mode, ZoomMode::FitWidth);
+    assert_eq!(second_view.scroll_to_page, Some(0));
+}
+
+#[test]
+fn restored_and_reopened_documents_use_saved_views_over_display_defaults() {
+    use crate::domain::settings::{DefaultDisplayMode, DefaultZoomMode};
+
+    let (directory, _context, mut app) = app_with_wheel_speed(100);
+    app.set_default_display_mode(DefaultDisplayMode::SinglePage);
+    app.set_default_zoom_mode(DefaultZoomMode::FitPage);
+
+    let view = SessionView {
+        page_index: 0,
+        page_x: 0.3,
+        page_y: 0.6,
+        display: SessionDisplayMode::Continuous,
+        zoom_mode: SessionZoomMode::Fixed,
+        zoom: 1.25,
+    };
+    let restored_path = directory.path().join("restored.pdf");
+    write_blank_pdf(&restored_path);
+    let canonical_restored = std::fs::canonicalize(&restored_path).unwrap();
+    app.restore_session(SessionState {
+        tabs: vec![SessionTab {
+            path: canonical_restored,
+            view: view.clone(),
+        }],
+        layout: SessionLayout {
+            entries: vec![SessionEntry::Single { tab_index: 0 }],
+            active_tab: Some(0),
+        },
+        ..SessionState::default()
+    });
+
+    let reopened_path = directory.path().join("reopened.pdf");
+    write_blank_pdf(&reopened_path);
+    assert!(
+        app.open_document_with_intent(reopened_path, OpenIntent::Reopened { view: view.clone() })
+            .is_some()
+    );
+    finish_async_document_opens(&mut app);
+
+    assert_eq!(app.documents.len(), 2);
+    for document in &app.documents {
+        assert_eq!(document.view.to_session(), view);
+    }
+}
+
 fn app_with_wheel_speed(percent: u16) -> (tempfile::TempDir, egui::Context, PrototypeApp) {
     use crate::domain::settings::AppSettings;
     use crate::persistence::settings_store::SettingsStore;
@@ -6636,6 +6742,7 @@ fn app_with_wheel_speed(percent: u16) -> (tempfile::TempDir, egui::Context, Prot
     SettingsStore::new(directory.path().join("settings.json"))
         .save(&AppSettings {
             wheel_scroll_speed: percent,
+            ..AppSettings::default()
         })
         .unwrap();
     let context = egui::Context::default();
@@ -6703,6 +6810,7 @@ fn app_with_wheel_speed_and_pdf(percent: u16) -> (tempfile::TempDir, egui::Conte
     SettingsStore::new(directory.path().join("settings.json"))
         .save(&AppSettings {
             wheel_scroll_speed: percent,
+            ..AppSettings::default()
         })
         .unwrap();
     let context = egui::Context::default();
