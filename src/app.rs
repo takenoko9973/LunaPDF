@@ -30,7 +30,7 @@ use crate::domain::document::{
     TileSpec,
 };
 use crate::domain::selection::{
-    PagePoint, SelectionSnapshot, TextPageSnapshot, TextSnapshotRequest,
+    PageLinkTarget, PagePoint, SelectionSnapshot, TextPageSnapshot, TextSnapshotRequest,
 };
 use crate::domain::session::{
     DisplayMode as SessionDisplayMode, SessionEntry, SessionLayout, SessionState, SessionTab,
@@ -183,12 +183,17 @@ const ACTIVE_REPAINT_DELAY: Duration = Duration::from_millis(33);
 const EXTERNAL_WAIT_REPAINT_DELAY: Duration = Duration::from_millis(300);
 const IDLE_REPAINT_DELAY: Duration = Duration::from_secs(1);
 
+#[cfg(test)]
+type TestUrlOpener = Box<dyn FnMut(&str) -> std::io::Result<()>>;
+
 pub(crate) struct PrototypeApp {
     tabs: TabState,
     documents: Vec<DocumentTab>,
     viewports: HashMap<SplitSide, PageViewport>,
     status: String,
     error: Option<String>,
+    #[cfg(test)]
+    external_url_opener: TestUrlOpener,
     #[cfg(windows)]
     default_apps_state: DefaultAppState,
     #[cfg(windows)]
@@ -953,6 +958,8 @@ impl PrototypeApp {
             viewports,
             status: "Drop a PDF into the window to open it".to_owned(),
             error: startup_error,
+            #[cfg(test)]
+            external_url_opener: Box::new(|_| panic!("tests must supply an external URL opener")),
             #[cfg(windows)]
             default_apps_state: DefaultAppState::Unavailable("まだ照会していません".to_owned()),
             #[cfg(windows)]
@@ -5583,6 +5590,7 @@ impl PrototypeApp {
         }
 
         let mut completed_drag = None;
+        let mut clicked_link = None;
         let mut annotation_action = None;
         let mut pan_delta = None;
         let mut clear_selection = false;
@@ -5677,6 +5685,9 @@ impl PrototypeApp {
                     .inner;
                 if interaction.completed_drag.is_some() {
                     completed_drag = interaction.completed_drag;
+                }
+                if interaction.clicked_link.is_some() {
+                    clicked_link = interaction.clicked_link;
                 }
                 if interaction.annotation_action.is_some() {
                     annotation_action = interaction.annotation_action;
@@ -5839,6 +5850,9 @@ impl PrototypeApp {
         }
         if let Some(action) = annotation_action {
             self.handle_annotation_ui_action(index, revision, action, ui.ctx());
+        }
+        if let Some(target) = clicked_link {
+            self.activate_page_link(index, target);
         }
     }
 
@@ -6078,6 +6092,28 @@ impl PrototypeApp {
         }
         if let Some(action) = interaction.annotation_action {
             self.handle_annotation_ui_action(index, revision, action, ui.ctx());
+        }
+        if let Some(target) = interaction.clicked_link {
+            self.activate_page_link(index, target);
+        }
+    }
+
+    fn activate_page_link(&mut self, index: usize, target: PageLinkTarget) {
+        match target {
+            PageLinkTarget::InternalPage { page_index } => {
+                self.documents[index].jump_to_page(page_index);
+            }
+            PageLinkTarget::ExternalUrl(url) => {
+                #[cfg(not(test))]
+                let result = crate::platform::open_external_url(&url);
+                #[cfg(test)]
+                let result = (self.external_url_opener)(&url);
+                if let Err(error) = result {
+                    self.error = Some(format!(
+                        "リンクを既定のブラウザーで開けませんでした。詳細: {error}"
+                    ));
+                }
+            }
         }
     }
 }

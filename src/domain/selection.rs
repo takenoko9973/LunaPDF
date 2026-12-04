@@ -93,19 +93,16 @@ pub(crate) struct TextSnapshotRequest {
     pub(crate) expected_revision: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-/// 非テキストのページ領域がポインター操作を占有する理由を識別する。
-pub(crate) enum NonTextTargetKind {
-    Image,
-    Link,
-    Form,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PageLinkTarget {
+    ExternalUrl(String),
+    InternalPage { page_index: usize },
 }
 
-#[derive(Clone, Copy, Debug)]
-/// 非テキストのヒットジオメトリと、カーソルに関係するPDF上の役割を保持する。
-pub(crate) struct NonTextTarget {
-    pub(crate) kind: NonTextTargetKind,
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PageLink {
     pub(crate) quad: PageQuad,
+    pub(crate) target: PageLinkTarget,
 }
 
 #[derive(Clone, Debug)]
@@ -113,8 +110,15 @@ pub(crate) struct TextPageSnapshot {
     pub(crate) page_index: usize,
     pub(crate) revision: u64,
     pub(crate) glyphs: Vec<GlyphSnapshot>,
-    /// テキスト選択とは独立してポインター操作を占有するページ要素。
-    pub(crate) non_text_targets: Vec<NonTextTarget>,
+    pub(crate) links: Vec<PageLink>,
+    /// 画像、フォーム、起動対象外のリンクなど、パンを開始できないページ領域。
+    pub(crate) non_text_targets: Vec<PageQuad>,
+}
+
+impl TextPageSnapshot {
+    pub(crate) fn link_at(&self, point: PagePoint) -> Option<&PageLink> {
+        self.links.iter().find(|link| link.quad.contains(point))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

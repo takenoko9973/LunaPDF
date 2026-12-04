@@ -1,6 +1,6 @@
 use super::*;
 use crate::domain::annotation::{AnnotationId, AnnotationKind, AnnotationSummary};
-use crate::domain::selection::PageQuad;
+use crate::domain::selection::{PageLink, PageQuad};
 use mupdf::Size;
 use mupdf::pdf::PdfDocument;
 
@@ -4292,6 +4292,153 @@ fn arrow_navigation_frame(context: &egui::Context, app: &mut PrototypeApp, event
             app.central_panel(ui, None);
         },
     );
+}
+
+#[test]
+fn pdf_external_link_uses_url_opener_and_displays_errors_in_both_views() {
+    use std::{cell::RefCell, rc::Rc};
+
+    let url = "https://example.com/index.pdf#page=2";
+    for display_mode in [DisplayMode::Continuous, DisplayMode::SinglePage] {
+        for fail in [false, true] {
+            let (_directory, mut app) = search_interaction_app(3);
+            prepare_arrow_view(&mut app, display_mode, 4.0);
+            set_page_link(
+                &mut app.documents[0],
+                PageLinkTarget::ExternalUrl(url.to_owned()),
+            );
+            let opened = Rc::new(RefCell::new(Vec::new()));
+            let calls = Rc::clone(&opened);
+            app.external_url_opener = Box::new(move |url| {
+                calls.borrow_mut().push(url.to_owned());
+                if fail {
+                    Err(std::io::Error::other("browser launch failed"))
+                } else {
+                    Ok(())
+                }
+            });
+
+            let context = egui::Context::default();
+            click_page_link(&context, &mut app, Pos2::new(600.0, 200.0));
+            assert_eq!(&*opened.borrow(), &[url]);
+            assert_eq!(app.documents[0].view.current_page, 0);
+            if fail {
+                let output = context.run_ui(Default::default(), |ui| app.error_banner(ui));
+                assert!(output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(text)
+                        if text.galley.text().contains("リンクを既定のブラウザーで開けませんでした。")
+                        && text.galley.text().contains("browser launch failed"))
+                }));
+            } else {
+                assert!(app.error.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn pdf_internal_link_jumps_in_the_clicked_split_pane_in_both_views() {
+    for display_mode in [DisplayMode::Continuous, DisplayMode::SinglePage] {
+        let (directory, mut app) = search_interaction_app(3);
+        prepare_arrow_view(&mut app, display_mode, 4.0);
+        let second_path = directory.path().join("second.pdf");
+        write_blank_pdf(&second_path);
+        app.open_document(second_path.clone());
+        let source = app.documents[0].info.as_ref().unwrap();
+        app.documents[1].info = Some(DocumentInfo {
+            path: second_path,
+            page_bounds: source.page_bounds.clone(),
+            highlight_count: source.highlight_count,
+            can_save_incrementally: source.can_save_incrementally,
+            highlight_capability: source.highlight_capability,
+            dirty: source.dirty,
+            revision: source.revision,
+            #[cfg(debug_assertions)]
+            open_time: source.open_time,
+            #[cfg(debug_assertions)]
+            physical_memory_bytes: source.physical_memory_bytes,
+            version: source.version,
+        });
+        app.documents[1].state = DocumentState::ReadyClean;
+        app.documents[1].view.display_mode = display_mode;
+        app.documents[1].view.zoom_mode = ZoomMode::Fixed;
+        app.documents[1].view.zoom = 4.0;
+        set_page_link(
+            &mut app.documents[1],
+            PageLinkTarget::InternalPage { page_index: 2 },
+        );
+        let first = app.tabs.tabs()[0].id();
+        let second = app.tabs.tabs()[1].id();
+        assert!(
+            app.tabs
+                .create_split(second, first, crate::domain::tabs::SplitPlacement::Right)
+        );
+        app.select_tab(0);
+        app.sync_pane_viewports();
+
+        let context = egui::Context::default();
+        click_page_link(&context, &mut app, Pos2::new(900.0, 200.0));
+        assert_eq!(app.active_index(), Some(1));
+        assert_eq!(app.documents[0].view.current_page, 0);
+        assert_eq!(app.documents[1].view.current_page, 2);
+        if display_mode == DisplayMode::Continuous {
+            assert_eq!(app.documents[1].view.scroll_to_page, Some(2));
+        }
+    }
+}
+
+fn set_page_link(tab: &mut DocumentTab, target: PageLinkTarget) {
+    let bounds = tab.info.as_ref().unwrap().page_bounds[0];
+    tab.text_snapshots.insert(
+        TextSnapshotKey {
+            page_index: 0,
+            revision: 0,
+        },
+        TextPageSnapshot {
+            page_index: 0,
+            revision: 0,
+            glyphs: Vec::new(),
+            links: vec![PageLink {
+                quad: PageQuad {
+                    upper_left: PagePoint::new(bounds.x0, bounds.y0),
+                    upper_right: PagePoint::new(bounds.x1, bounds.y0),
+                    lower_left: PagePoint::new(bounds.x0, bounds.y1),
+                    lower_right: PagePoint::new(bounds.x1, bounds.y1),
+                },
+                target,
+            }],
+            non_text_targets: Vec::new(),
+        },
+    );
+}
+
+fn click_page_link(context: &egui::Context, app: &mut PrototypeApp, pos: Pos2) {
+    for events in [
+        vec![Event::PointerMoved(pos)],
+        vec![Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }],
+        vec![Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+    ] {
+        let _ = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 700.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                app.central_panel(ui, None);
+            },
+        );
+    }
 }
 
 #[test]

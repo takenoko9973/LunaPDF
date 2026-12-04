@@ -129,12 +129,9 @@ fn shell_execute_result(result: HINSTANCE) -> io::Result<()> {
     }
 }
 
-/// Windowsの正規の既定アプリ設定画面を、LunaPDFの登録名を指定して開く。
-///
-/// Settings URIのactivationだけを行い、関連付けやUserChoiceを直接変更しない。
 #[cfg(windows)]
-pub(crate) fn open_default_apps_settings() -> io::Result<()> {
-    let uri = wide_string(DEFAULT_APPS_URI);
+pub(in crate::platform) fn shell_open(uri: &str) -> io::Result<()> {
+    let uri = wide_string(uri);
     let result = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
@@ -146,6 +143,14 @@ pub(crate) fn open_default_apps_settings() -> io::Result<()> {
         )
     };
     shell_execute_result(result)
+}
+
+/// Windowsの正規の既定アプリ設定画面を、LunaPDFの登録名を指定して開く。
+///
+/// Settings URIのactivationだけを行い、関連付けやUserChoiceを直接変更しない。
+#[cfg(windows)]
+pub(crate) fn open_default_apps_settings() -> io::Result<()> {
+    shell_open(DEFAULT_APPS_URI)
 }
 
 #[cfg(test)]

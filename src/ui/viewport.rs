@@ -1,6 +1,6 @@
 use eframe::egui::{
-    Color32, CursorIcon, PointerButton, Popup, Pos2, Rect, Sense, Shape, Stroke, TextureHandle, Ui,
-    Vec2,
+    Color32, CursorIcon, Event, PointerButton, Popup, Pos2, Rect, Sense, Shape, Stroke,
+    TextureHandle, Ui, Vec2,
 };
 
 use crate::domain::annotation::{
@@ -9,7 +9,7 @@ use crate::domain::annotation::{
 };
 use crate::domain::document::{PageRect, RenderedTile, SearchMatch};
 use crate::domain::selection::{
-    NonTextTargetKind, PagePoint, PageQuad, SelectionSnapshot, TextPageSnapshot,
+    PageLink, PageLinkTarget, PagePoint, PageQuad, SelectionSnapshot, TextPageSnapshot,
     selected_display_quads, selection_contains_point, snap_to_glyph,
     snap_to_glyph_with_max_distance,
 };
@@ -28,6 +28,7 @@ pub(crate) struct PageViewport {
     context_page: Option<usize>,
     context_target: Option<AnnotationContextTarget>,
     primary_press: Option<PrimaryPressSource>,
+    link_press: Option<LinkPress>,
     clear_selection_on_click: bool,
     blank_pan: Option<BlankPanState>,
 }
@@ -35,6 +36,7 @@ pub(crate) struct PageViewport {
 #[derive(Default)]
 pub(crate) struct PageInteraction {
     pub(crate) completed_drag: Option<(usize, PagePoint, PagePoint)>,
+    pub(crate) clicked_link: Option<PageLinkTarget>,
     pub(crate) annotation_action: Option<AnnotationUiAction>,
     pub(crate) pan_delta: Option<Vec2>,
     pub(crate) clear_selection: bool,
@@ -55,6 +57,11 @@ pub(crate) enum PageCursorTarget {
 enum PrimaryPressSource {
     Page(usize),
     Background,
+}
+
+struct LinkPress {
+    link: PageLink,
+    origin: Pos2,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -216,6 +223,18 @@ impl PageViewport {
         // ScrollArea内のページ矩形はツールバー、サイドバー、ステータス領域の背後まで
         // 延びうる。PDF入力は実際に露出しているclip範囲だけへ限定する。
         let interaction_rect = response.rect.intersect(ui.clip_rect());
+        let contains_pointer = |position| {
+            interaction_rect.contains(position)
+                && input_excluded_rect.is_none_or(|rect| !rect.contains(position))
+                && ui.ctx().layer_id_at(position) == Some(ui.layer_id())
+        };
+        let page_point_at = |position| page_point_from_screen(position, screen_rect, bounds);
+        let link_at = |position| {
+            if !contains_pointer(position) {
+                return None;
+            }
+            text_snapshot?.link_at(page_point_at(position))
+        };
 
         if let Some(selection) = selection.filter(|value| value.page_index == page_index) {
             for quad in &selection.display_quads {
@@ -233,22 +252,17 @@ impl PageViewport {
         let pointer_page_point = response
             .interact_pointer_pos()
             .or_else(|| ui.input(|input| input.pointer.latest_pos()))
-            .filter(|position| interaction_rect.contains(*position))
-            .filter(|position| input_excluded_rect.is_none_or(|rect| !rect.contains(*position)))
-            .filter(|position| ui.ctx().layer_id_at(*position) == Some(ui.layer_id()))
-            .map(|position| page_point_from_screen(position, screen_rect, bounds));
+            .filter(|position| contains_pointer(*position))
+            .map(page_point_at);
+        let popup_was_open = Popup::is_any_open(ui.ctx());
         let (secondary_released, secondary_position) = ui.input(|input| {
             (
                 input.pointer.button_released(PointerButton::Secondary),
                 input.pointer.latest_pos(),
             )
         });
-        let secondary_released_here = secondary_released
-            && secondary_position.is_some_and(|position| {
-                interaction_rect.contains(position)
-                    && input_excluded_rect.is_none_or(|rect| !rect.contains(position))
-                    && ui.ctx().layer_id_at(position) == Some(ui.layer_id())
-            });
+        let secondary_released_here =
+            secondary_released && secondary_position.is_some_and(contains_pointer);
         if secondary_released_here {
             let selection_available =
                 pointer_page_point
@@ -276,6 +290,9 @@ impl PageViewport {
 
         if response.double_clicked_by(PointerButton::Primary)
             && let Some(point) = pointer_page_point
+            && text_snapshot
+                .and_then(|snapshot| snapshot.link_at(point))
+                .is_none()
             && let Some(page) = annotation_page
         {
             let hits = annotations_at_point(&page.annotations, point);
@@ -290,32 +307,42 @@ impl PageViewport {
             };
         }
 
-        let (primary_pressed, primary_released, pointer_position, press_origin) =
-            ui.input(|input| {
+        let (primary_pressed_at, primary_released_at, pointer_position, pointer_dragging) = ui
+            .input(|input| {
+                let mut pressed_at = None;
+                let mut released_at = None;
+                for event in &input.events {
+                    if let Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        ..
+                    } = event
+                    {
+                        if *pressed {
+                            pressed_at = Some(*pos);
+                            released_at = None;
+                        } else {
+                            released_at = Some(*pos);
+                        }
+                    }
+                }
                 (
-                    input.pointer.button_pressed(PointerButton::Primary),
-                    input.pointer.button_released(PointerButton::Primary),
+                    pressed_at,
+                    released_at,
                     input.pointer.latest_pos(),
-                    input.pointer.press_origin(),
+                    input.pointer.is_decidedly_dragging(),
                 )
             });
-        let origin = press_origin.or(pointer_position);
-        if primary_pressed
-            && origin.is_some_and(|position| {
-                interaction_rect.contains(position)
-                    && input_excluded_rect.is_none_or(|rect| !rect.contains(position))
-                    && ui.ctx().layer_id_at(position) == Some(ui.layer_id())
-            })
-        {
-            let origin = origin.expect("the page contains the checked pointer origin");
-            let point = page_point_from_screen(origin, screen_rect, bounds);
+        let drag_threshold = ui
+            .ctx()
+            .options(|options| options.input_options.max_click_dist);
+        let page_tolerance =
+            glyph_hit_tolerance_in_page_points(screen_rect, bounds, drag_threshold);
+        if let Some(origin) = primary_pressed_at.filter(|position| contains_pointer(*position)) {
+            let point = page_point_at(origin);
             let inside_selection = selection
                 .is_some_and(|selection| selection_contains_point(selection, page_index, point));
-            let logical_tolerance = ui
-                .ctx()
-                .options(|options| options.input_options.max_click_dist);
-            let page_tolerance =
-                glyph_hit_tolerance_in_page_points(screen_rect, bounds, logical_tolerance);
             let press_kind = classify_page_press(
                 page_index,
                 point,
@@ -326,6 +353,12 @@ impl PageViewport {
             );
 
             self.primary_press = Some(PrimaryPressSource::Page(page_index));
+            self.link_press = link_at(origin)
+                .filter(|_| !suppress_annotation_hover && !popup_was_open)
+                .map(|link| LinkPress {
+                    link: link.clone(),
+                    origin,
+                });
             self.clear_selection_on_click = selection.is_some() && !inside_selection;
             self.blank_pan = match press_kind {
                 PagePressKind::Blank => Some(BlankPanState::new(
@@ -354,9 +387,7 @@ impl PageViewport {
             self.drag_active = false;
         }
 
-        let drag_threshold = ui
-            .ctx()
-            .options(|options| options.input_options.max_click_dist);
+        let owns_primary_press = self.primary_press == Some(PrimaryPressSource::Page(page_index));
         if self.drag_page == Some(page_index)
             && let (Some(origin), Some(position)) = (self.drag_origin_screen, pointer_position)
         {
@@ -382,7 +413,7 @@ impl PageViewport {
 
         self.paint_drag_preview(ui, screen_rect, page_index, bounds, text_snapshot);
 
-        if primary_released && self.primary_press == Some(PrimaryPressSource::Page(page_index)) {
+        if let Some(released_at) = primary_released_at.filter(|_| owns_primary_press) {
             let pan_was_active = self.blank_pan.is_some_and(|pan| pan.active);
             let completed = self.drag_active.then(|| {
                 self.drag_start
@@ -391,6 +422,18 @@ impl PageViewport {
             });
             interaction.clear_selection =
                 self.clear_selection_on_click && !self.drag_active && !pan_was_active;
+            if response.clicked_by(PointerButton::Primary)
+                && !suppress_annotation_hover
+                && !popup_was_open
+                && !secondary_released_here
+                && !self.drag_active
+                && !pan_was_active
+                && let Some(press) = self.link_press.take()
+                && !selection_drag_exceeds_threshold(press.origin, released_at, drag_threshold)
+                && link_at(released_at) == Some(&press.link)
+            {
+                interaction.clicked_link = Some(press.link.target);
+            }
             self.cancel_primary_interaction();
             interaction.completed_drag = completed.flatten();
         }
@@ -405,12 +448,31 @@ impl PageViewport {
         {
             interaction.annotation_action = Some(action);
         }
-        let context_menu_open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&response));
-        if annotation_hover_is_allowed(
+        let context_menu_open = popup_was_open || Popup::is_any_open(ui.ctx());
+        let hover_allowed = page_hover_is_allowed(
             suppress_annotation_hover,
-            self.drag_active || self.blank_pan.is_some(),
+            self.drag_active || self.blank_pan.is_some() || pointer_dragging,
             context_menu_open,
-        ) && let Some(point) = pointer_page_point
+        );
+        if let Some(link) = pointer_position.and_then(link_at).filter(|_| hover_allowed) {
+            paint_quad(
+                ui,
+                screen_rect,
+                bounds,
+                link.quad,
+                Color32::from_rgba_unmultiplied(70, 155, 235, 40),
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(45, 120, 200, 120)),
+            );
+            response.clone().on_hover_ui_at_pointer(|ui| {
+                match &link.target {
+                    PageLinkTarget::ExternalUrl(url) => ui.label(url),
+                    PageLinkTarget::InternalPage { page_index } => {
+                        ui.label(format!("ページ {} へ移動", page_index + 1))
+                    }
+                };
+            });
+        } else if hover_allowed
+            && let Some(point) = pointer_page_point
             && let Some(page) = annotation_page
         {
             let hits = annotations_at_point(&page.annotations, point);
@@ -426,22 +488,24 @@ impl PageViewport {
                 });
             }
         }
-        interaction.cursor_target = pointer_page_point.map(|point| {
-            let logical_tolerance = ui
-                .ctx()
-                .options(|options| options.input_options.max_click_dist);
-            let page_tolerance =
-                glyph_hit_tolerance_in_page_points(screen_rect, bounds, logical_tolerance);
-            classify_page_press(
-                page_index,
-                point,
-                page_tolerance,
-                text_snapshot,
-                selection,
-                annotation_page,
-            )
-            .cursor_target()
-        });
+        interaction.cursor_target = pointer_position
+            .filter(|position| contains_pointer(*position))
+            .map(page_point_at)
+            .map(|point| {
+                let press_kind = classify_page_press(
+                    page_index,
+                    point,
+                    page_tolerance,
+                    text_snapshot,
+                    selection,
+                    annotation_page,
+                );
+                if press_kind == PagePressKind::Link && !hover_allowed {
+                    PageCursorTarget::OtherInteractive
+                } else {
+                    press_kind.cursor_target()
+                }
+            });
         interaction
     }
 
@@ -525,6 +589,7 @@ impl PageViewport {
         self.drag_origin_screen = None;
         self.drag_active = false;
         self.primary_press = None;
+        self.link_press = None;
         self.clear_selection_on_click = false;
         self.blank_pan = None;
     }
@@ -558,7 +623,7 @@ impl PageViewport {
     }
 }
 
-fn annotation_hover_is_allowed(
+fn page_hover_is_allowed(
     externally_suppressed: bool,
     selection_drag_active: bool,
     context_menu_open: bool,
@@ -576,6 +641,12 @@ fn classify_page_press(
     selection: Option<&SelectionSnapshot>,
     annotation_page: Option<&AnnotationPageSnapshot>,
 ) -> PagePressKind {
+    if text_snapshot
+        .and_then(|snapshot| snapshot.link_at(point))
+        .is_some()
+    {
+        return PagePressKind::Link;
+    }
     if selection.is_some_and(|selection| selection_contains_point(selection, page_index, point)) {
         return PagePressKind::Selection;
     }
@@ -597,17 +668,10 @@ fn classify_page_press(
     if annotation_hit {
         return PagePressKind::Annotation;
     }
-    let link_hit = text_snapshot
-        .non_text_targets
-        .iter()
-        .any(|target| target.kind == NonTextTargetKind::Link && target.quad.contains(point));
-    if link_hit {
-        return PagePressKind::Link;
-    }
     let independent_hit = text_snapshot
         .non_text_targets
         .iter()
-        .any(|target| target.quad.contains(point));
+        .any(|quad| quad.contains(point));
     // このビューアーが現在すべての種類に専用の左クリック操作を提供していなくても、
     // フォームと画像はポインタ領域を引き続き所有する。
     if independent_hit {
@@ -730,7 +794,7 @@ mod tests {
         AnnotationId, AnnotationKind, AnnotationPageSnapshot, AnnotationSnapshot,
     };
     use crate::domain::document::TileSpec;
-    use crate::domain::selection::{GlyphSnapshot, NonTextTarget};
+    use crate::domain::selection::GlyphSnapshot;
 
     const TEST_POINTER_CLICK_THRESHOLD: f32 = 6.0;
 
@@ -778,6 +842,7 @@ mod tests {
                 },
                 line_index: 0,
             }],
+            links: Vec::new(),
             non_text_targets: Vec::new(),
         }
     }
@@ -843,6 +908,154 @@ mod tests {
             button,
             pressed,
             modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn link_frame(
+        context: &egui::Context,
+        viewport: &mut PageViewport,
+        target: PageLinkTarget,
+        events: Vec<egui::Event>,
+        suppress_hover: bool,
+    ) -> (PageInteraction, egui::FullOutput) {
+        let mut snapshot = text_snapshot();
+        snapshot.links.push(PageLink {
+            quad: snapshot.glyphs[0].quad,
+            target,
+        });
+        let mut annotations = annotation_page(&[1]);
+        annotations.annotations[0].contents = "注釈コメント".to_owned();
+        let mut interaction = PageInteraction::default();
+        let output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(200.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                interaction = viewport.interact_at(
+                    ui,
+                    PageInteractionInput {
+                        screen_rect: Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::splat(100.0)),
+                        page_index: 0,
+                        bounds: PageRect {
+                            x0: 0.0,
+                            y0: 0.0,
+                            x1: 100.0,
+                            y1: 100.0,
+                        },
+                        text_snapshot: Some(&snapshot),
+                        selection: None,
+                        annotation_page: Some(&annotations),
+                        can_create_highlight: false,
+                        suppress_annotation_hover: suppress_hover,
+                        input_excluded_rect: None,
+                    },
+                );
+            },
+        );
+        (interaction, output)
+    }
+
+    #[test]
+    fn pdf_link_hover_highlights_the_quad_and_prioritizes_the_destination_tooltip() {
+        for (target, label) in [
+            (
+                PageLinkTarget::ExternalUrl("https://example.com".to_owned()),
+                "https://example.com",
+            ),
+            (
+                PageLinkTarget::InternalPage { page_index: 2 },
+                "ページ 3 へ移動",
+            ),
+        ] {
+            let context = egui::Context::default();
+            context.all_styles_mut(|style| {
+                style.interaction.tooltip_delay = 0.0;
+                style.interaction.show_tooltips_only_when_still = false;
+            });
+            let mut viewport = PageViewport::default();
+            link_frame(&context, &mut viewport, target.clone(), vec![], false);
+            link_frame(
+                &context,
+                &mut viewport,
+                target.clone(),
+                vec![Event::PointerMoved(Pos2::new(30.0, 30.0))],
+                false,
+            );
+            let (interaction, output) =
+                link_frame(&context, &mut viewport, target.clone(), vec![], false);
+
+            assert_eq!(
+                pdf_cursor_icon(interaction.cursor_target, false, false),
+                CursorIcon::PointingHand
+            );
+            let highlights_link = |shape: &egui::epaint::ClippedShape| {
+                matches!(&shape.shape, Shape::Path(path) if path.points == [
+                    Pos2::new(20.0, 20.0), Pos2::new(40.0, 20.0),
+                    Pos2::new(40.0, 40.0), Pos2::new(20.0, 40.0),
+                ] && path.fill.a() > 0 && path.fill.a() < 255)
+            };
+            assert!(output.shapes.iter().any(highlights_link));
+            let labels = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    Shape::Text(text) => Some(text.galley.text()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                labels.contains(&label),
+                "expected {label:?}, got {labels:?}"
+            );
+            assert!(!labels.contains(&"注釈コメント"));
+
+            let (interaction, output) = link_frame(&context, &mut viewport, target, vec![], true);
+            assert_eq!(
+                pdf_cursor_icon(interaction.cursor_target, false, false),
+                CursorIcon::Default
+            );
+            assert!(!output.shapes.iter().any(highlights_link));
+        }
+    }
+
+    #[test]
+    fn pdf_link_activates_only_on_an_undragged_click_released_on_the_same_link() {
+        let on_link = Pos2::new(39.0, 30.0);
+        let just_outside = Pos2::new(41.0, 30.0);
+        let far_away = Pos2::new(80.0, 30.0);
+        let target = PageLinkTarget::InternalPage { page_index: 2 };
+
+        for (pressed_at, intermediate, released_at, clicked) in [
+            (on_link, None, on_link, true),
+            (on_link, None, just_outside, false),
+            (just_outside, None, on_link, false),
+            (on_link, None, Pos2::new(21.0, 30.0), false),
+            (on_link, Some(far_away), on_link, false),
+            (on_link, Some(far_away), far_away, false),
+        ] {
+            let context = egui::Context::default();
+            context.options_mut(|options| {
+                options.input_options.max_click_dist = TEST_POINTER_CLICK_THRESHOLD;
+            });
+            let mut viewport = PageViewport::default();
+            link_frame(&context, &mut viewport, target.clone(), vec![], false);
+            let (press, _) = link_frame(
+                &context,
+                &mut viewport,
+                target.clone(),
+                vec![primary_button_event(pressed_at, true)],
+                false,
+            );
+            assert!(press.clicked_link.is_none());
+            let mut events = Vec::new();
+            if let Some(position) = intermediate {
+                events.push(Event::PointerMoved(position));
+            }
+            events.push(primary_button_event(released_at, false));
+            let (release, _) = link_frame(&context, &mut viewport, target.clone(), events, false);
+            assert_eq!(release.clicked_link, clicked.then(|| target.clone()));
         }
     }
 
@@ -1061,11 +1274,11 @@ mod tests {
     }
 
     #[test]
-    fn annotation_hover_is_suppressed_by_every_competing_interaction() {
-        assert!(annotation_hover_is_allowed(false, false, false));
-        assert!(!annotation_hover_is_allowed(true, false, false));
-        assert!(!annotation_hover_is_allowed(false, true, false));
-        assert!(!annotation_hover_is_allowed(false, false, true));
+    fn page_hover_is_suppressed_by_every_competing_interaction() {
+        assert!(page_hover_is_allowed(false, false, false));
+        assert!(!page_hover_is_allowed(true, false, false));
+        assert!(!page_hover_is_allowed(false, true, false));
+        assert!(!page_hover_is_allowed(false, false, true));
     }
 
     #[test]
@@ -1118,14 +1331,11 @@ mod tests {
             PagePressKind::Blank
         );
 
-        text.non_text_targets.push(NonTextTarget {
-            kind: NonTextTargetKind::Image,
-            quad: PageQuad {
-                upper_left: PagePoint::new(60.0, 60.0),
-                upper_right: PagePoint::new(90.0, 60.0),
-                lower_left: PagePoint::new(60.0, 90.0),
-                lower_right: PagePoint::new(90.0, 90.0),
-            },
+        text.non_text_targets.push(PageQuad {
+            upper_left: PagePoint::new(60.0, 60.0),
+            upper_right: PagePoint::new(90.0, 60.0),
+            lower_left: PagePoint::new(60.0, 90.0),
+            lower_right: PagePoint::new(90.0, 90.0),
         });
         assert_eq!(
             classify_page_press(
@@ -1142,14 +1352,14 @@ mod tests {
         let mut no_glyphs = text.clone();
         no_glyphs.glyphs.clear();
         no_glyphs.non_text_targets.clear();
-        no_glyphs.non_text_targets.push(NonTextTarget {
-            kind: NonTextTargetKind::Link,
+        no_glyphs.links.push(PageLink {
             quad: PageQuad {
                 upper_left: PagePoint::new(60.0, 60.0),
                 upper_right: PagePoint::new(90.0, 60.0),
                 lower_left: PagePoint::new(60.0, 90.0),
                 lower_right: PagePoint::new(90.0, 90.0),
             },
+            target: PageLinkTarget::InternalPage { page_index: 1 },
         });
         assert_eq!(
             classify_page_press(
@@ -1162,7 +1372,7 @@ mod tests {
             ),
             PagePressKind::Link
         );
-        no_glyphs.non_text_targets.clear();
+        no_glyphs.links.clear();
         let highlight = annotation_page(&[17]);
         assert_eq!(
             classify_page_press(

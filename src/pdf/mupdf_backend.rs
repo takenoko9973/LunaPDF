@@ -14,12 +14,12 @@ use anyhow::{Context, Result, anyhow, ensure};
 use mupdf::color::AnnotationColor;
 use mupdf::pdf::{
     AnnotationFlags, AnnotationQuadPoints, Encryption, PdfAnnotation, PdfAnnotationType,
-    PdfDocument, PdfWriteOptions, Permission, WidgetType,
+    PdfDestination, PdfDocument, PdfObject, PdfPage, PdfWriteOptions, Permission, WidgetType,
 };
 use mupdf::text_page::SearchHitResponse;
 use mupdf::{
     Colorspace, Device, DisplayList, IRect, Matrix, Outline, Pixmap, Point, Quad, Rect,
-    TextBlockContent, TextPage, TextPageFlags,
+    TextBlockContent, TextPageFlags,
 };
 use tempfile::{Builder as TempFileBuilder, TempPath};
 #[cfg(windows)]
@@ -38,11 +38,12 @@ use crate::domain::document::{
     ThumbnailRequest, TileRequest, TileSpec,
 };
 use crate::domain::selection::{
-    GlyphSnapshot, NonTextTarget, NonTextTargetKind, PagePoint, PageQuad, SelectionSnapshot,
+    GlyphSnapshot, PageLink, PageLinkTarget, PagePoint, PageQuad, SelectionSnapshot,
     TextPageSnapshot, TextSnapshotRequest, selected_display_quads, selected_quads, selected_text,
 };
 #[cfg(any(windows, test))]
 use crate::pdf::print_layout::PdfRotation;
+use crate::platform::external_http_url;
 
 // PDF の数値オブジェクトは増分更新のシリアライズ時に座標を丸めることがある。
 // PDF ポイントの 100 分の 1 は対応するズーム範囲の表示ピクセル精度を下回りつつ、
@@ -581,14 +582,7 @@ impl MuPdfBackend {
         if request.expected_revision != self.revision {
             return Ok(None);
         }
-        let (_text_page, glyphs, non_text_targets, _extraction_time) =
-            load_text_snapshot(&self.document, request.page_index, self.page_bounds.len())?;
-        Ok(Some(TextPageSnapshot {
-            page_index: request.page_index,
-            revision: self.revision,
-            glyphs,
-            non_text_targets,
-        }))
+        load_text_snapshot(&self.document, request, self.page_bounds.len()).map(Some)
     }
 
     /// リビジョンに束縛された 1 ページ分の編集可能な注釈メタデータを読み取る。
@@ -694,8 +688,12 @@ impl MuPdfBackend {
         start: PagePoint,
         end: PagePoint,
     ) -> Result<SelectionSnapshot> {
-        let (_text_page, glyphs, _non_text_targets, extraction_time) =
-            load_text_snapshot(&self.document, page_index, self.page_bounds.len())?;
+        let page = self
+            .document
+            .load_pdf_page(page_number(page_index, self.page_bounds.len())?)?;
+        let extraction_started = Instant::now();
+        let (glyphs, _) = extract_page_text(&page)?;
+        let extraction_time = extraction_started.elapsed();
         // ドラッグプレビューは既にポインター位置をスナップショットの字形へ解決している。
         // ここで MuPDF の点選択を再実行すると端点の字形が除外されるため、確定表示、コピー、
         // Highlight は全て同じ範囲から導出する。
@@ -1657,17 +1655,68 @@ fn document_has_signed_signature(document: &PdfDocument) -> Result<bool> {
 
 fn load_text_snapshot(
     document: &PdfDocument,
-    page_index: usize,
+    request: TextSnapshotRequest,
     page_count: usize,
-) -> Result<(TextPage, Vec<GlyphSnapshot>, Vec<NonTextTarget>, Duration)> {
+) -> Result<TextPageSnapshot> {
+    let page_index = request.page_index;
     let page = document.load_pdf_page(page_number(page_index, page_count)?)?;
-    let extraction_started = Instant::now();
+    let (glyphs, mut non_text_targets) = extract_page_text(&page)?;
+
+    let mut links = Vec::new();
+    for link in page.resolved_links()? {
+        let link = link?;
+        let quad = page_quad_from_mupdf(&Quad::from(link.bounds));
+        if let Some(PdfDestination::Page { page, .. }) = link.action.destination()
+            && (*page as usize) < page_count
+        {
+            links.push(PageLink {
+                quad,
+                target: PageLinkTarget::InternalPage {
+                    page_index: *page as usize,
+                },
+            });
+        } else {
+            non_text_targets.push(quad);
+        }
+    }
+
+    // MuPDF の解決処理は URI の前に基底 URI を補い、PDF を指す URL を別種の
+    // アクションに変換することがある。HTTP(S) の判定には注釈に記録された URI を使う。
+    let page_ctm = page.ctm()?;
+    for annotation in page.link_annotations()? {
+        let annotation = annotation?;
+        let Ok(bounds) = annotation.rect(Some(&page_ctm)) else {
+            continue;
+        };
+        if let Some(url) = link_annotation_http_url(&annotation.into_inner())? {
+            links.push(PageLink {
+                quad: page_quad_from_mupdf(&Quad::from(bounds)),
+                target: PageLinkTarget::ExternalUrl(url),
+            });
+        }
+    }
+    for widget in page.widgets() {
+        non_text_targets.push(page_quad_from_mupdf(&Quad::from(
+            widget.annotation().bounds()?,
+        )));
+    }
+
+    Ok(TextPageSnapshot {
+        page_index,
+        revision: request.expected_revision,
+        glyphs,
+        links,
+        non_text_targets,
+    })
+}
+
+fn extract_page_text(page: &PdfPage) -> Result<(Vec<GlyphSnapshot>, Vec<PageQuad>)> {
     // 空のフラグで MuPDF 標準の抽出ベースラインを記録する。Typst 固有のバウンディングボックス
     // 調整には、まず文書化された比較が必要である。
     let text_page = page.to_text_page(TextPageFlags::empty())?;
     let structured = text_page.structured();
     let mut glyphs = Vec::new();
-    let mut non_text_targets = Vec::new();
+    let mut image_quads = Vec::new();
     let mut line_index = 0;
 
     for block in structured.blocks {
@@ -1683,34 +1732,46 @@ fn load_text_snapshot(
                 }
             }
             TextBlockContent::Image { .. } => {
-                non_text_targets.push(NonTextTarget {
-                    kind: NonTextTargetKind::Image,
-                    quad: page_quad_from_mupdf(&Quad::from(block.bounds)),
-                });
+                image_quads.push(page_quad_from_mupdf(&Quad::from(block.bounds)));
             }
             TextBlockContent::Other => {}
         }
     }
+    Ok((glyphs, image_quads))
+}
 
-    for link in page.resolved_links()? {
-        non_text_targets.push(NonTextTarget {
-            kind: NonTextTargetKind::Link,
-            quad: page_quad_from_mupdf(&Quad::from(link?.bounds)),
-        });
+fn link_annotation_http_url(annotation: &PdfObject) -> Result<Option<String>> {
+    if annotation.get_dict("Dest")?.is_some() {
+        return Ok(None);
     }
-    for widget in page.widgets() {
-        non_text_targets.push(NonTextTarget {
-            kind: NonTextTargetKind::Form,
-            quad: page_quad_from_mupdf(&Quad::from(widget.annotation().bounds()?)),
-        });
+    let action = if let Some(action) = annotation.get_dict("A")? {
+        Some(action)
+    } else if let Some(additional) = annotation.get_dict("AA")? {
+        match additional.get_dict("D")? {
+            Some(action) => Some(action),
+            None => additional.get_dict("U")?,
+        }
+    } else {
+        None
+    };
+    let Some(action) = action else {
+        return Ok(None);
+    };
+    let is_uri = action
+        .get_dict("S")?
+        .and_then(|kind| kind.as_name().ok())
+        .is_some_and(|kind| kind == b"URI");
+    if !is_uri {
+        return Ok(None);
     }
-
-    Ok((
-        text_page,
-        glyphs,
-        non_text_targets,
-        extraction_started.elapsed(),
-    ))
+    let uri = action
+        .get_dict("URI")?
+        .and_then(|value| value.as_bytes().ok());
+    Ok(uri
+        .as_deref()
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(external_http_url)
+        .map(str::to_owned))
 }
 
 fn pixmap_samples_to_rgba(
@@ -2051,7 +2112,7 @@ mod tests {
         FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, GetFileAttributesW, SetFileAttributesW,
     };
 
-    use mupdf::pdf::{Encryption, PdfObject};
+    use mupdf::pdf::Encryption;
     use mupdf::shape::{Shape, TextOptions};
     use mupdf::{DestinationKind, Size};
     use mupdf::{document::Location, link::LinkDestination};
@@ -3891,6 +3952,87 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn text_snapshot_extracts_only_http_urls_and_in_range_internal_links() {
+        use mupdf::pdf::{LinkAction, PdfAction, PdfLink};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("links.pdf");
+        let mut document = PdfDocument::new();
+        let mut page = document.new_page(Size::new(300.0, 200.0)).unwrap();
+        document.new_page(Size::new(300.0, 200.0)).unwrap();
+
+        let http = "http://example.com/index";
+        let https = " HtTpS://example.com/document.pdf#page=2 ";
+        let actions = [
+            LinkAction::Action(PdfAction::Uri(http.to_owned())),
+            LinkAction::Action(PdfAction::Uri(https.to_owned())),
+            LinkAction::Dest(PdfDestination::Page {
+                page: 1,
+                kind: DestinationKind::Fit,
+            }),
+            LinkAction::Action(PdfAction::Uri("javascript:alert(1)".to_owned())),
+            LinkAction::Action(PdfAction::Uri("file:///tmp/example.pdf".to_owned())),
+            LinkAction::Action(PdfAction::Uri("mailto:user@example.com".to_owned())),
+            LinkAction::Action(PdfAction::Uri("https://example.com/\nbad".to_owned())),
+            LinkAction::Dest(PdfDestination::Page {
+                page: 0,
+                kind: DestinationKind::Fit,
+            }),
+        ];
+        let links = actions
+            .into_iter()
+            .enumerate()
+            .map(|(index, action)| {
+                let top = 10.0 + index as f32 * 20.0;
+                PdfLink {
+                    bounds: Rect::new(10.0, top, 130.0, top + 10.0),
+                    action,
+                }
+            })
+            .collect::<Vec<_>>();
+        page.add_links(&mut document, &links).unwrap();
+        // 正常な宛先を作ってから範囲外のページ番号に置き換える。
+        let mut invalid_destination = page
+            .link_annotations()
+            .unwrap()
+            .last()
+            .unwrap()
+            .unwrap()
+            .into_inner()
+            .get_dict("Dest")
+            .unwrap()
+            .unwrap();
+        invalid_destination
+            .array_put(0, PdfObject::new_int(99).unwrap())
+            .unwrap();
+        document.save(path.to_str().unwrap()).unwrap();
+
+        let snapshot = MuPdfBackend::open(path)
+            .unwrap()
+            .text_snapshot(TextSnapshotRequest {
+                page_index: 0,
+                expected_revision: 0,
+            })
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(snapshot.links.len(), 3);
+        for (index, target) in [
+            PageLinkTarget::ExternalUrl(http.to_owned()),
+            PageLinkTarget::ExternalUrl(https.trim().to_owned()),
+            PageLinkTarget::InternalPage { page_index: 1 },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let top = 10.0 + index as f32 * 20.0;
+            let link = snapshot.link_at(PagePoint::new(70.0, top + 5.0)).unwrap();
+            assert_eq!(link.target, target);
+            assert_eq!(link.quad.bounds(), (10.0, top, 130.0, top + 10.0));
+        }
     }
 
     #[test]

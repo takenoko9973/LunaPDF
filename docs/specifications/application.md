@@ -58,13 +58,27 @@ Windows インストーラーは PDF の「プログラムから開く」候補�
 
 通常のホイールは PDF ビューをスクロールする。設定から行単位ホイールの速度を変えられ、Ctrl を伴うホイールのズーム量はこの速度設定の影響を受けない。タッチパッドのピンチ操作もズーム入力として扱う。
 
-PDF の空白部分またはページ外の背景を左ドラッグすると、縦横両方向に表示位置をパンできる。ページ上の文字をドラッグした場合はテキスト選択が優先される。連続表示ではビュー上の中クリックで自動スクロールを開始し、ポインターの位置を動かして方向と速度を変える。別のマウスボタン、Escape、ウィンドウのフォーカス喪失で停止する。単ページ表示では自動スクロールを開始しない。
+PDF の空白部分またはページ外の背景を左ドラッグすると、縦横両方向に表示位置をパンできる。リンクの領域外で文字からドラッグを始めると、テキスト選択が優先される。連続表示ではビュー上の中クリックで自動スクロールを開始し、ポインターの位置を動かして方向と速度を変える。別のマウスボタン、Escape、ウィンドウのフォーカス喪失で停止する。単ページ表示では自動スクロールを開始しない。
 
 ホイール速度設定は「設定」メニューから変更でき、初期値 100%、範囲 25% から 300%（既定値に戻す操作を含む）で、変更はセッションとは別の設定ファイルへ保存する。
 
 確認箇所：[src/app/navigation.rs](../../src/app/navigation.rs) の update_autoscroll、autoscroll_velocity、[src/ui/viewport.rs](../../src/ui/viewport.rs) の PageViewport、[src/app.rs](../../src/app.rs) の set_wheel_scroll_speed、continuous_view、single_page_view、[src/domain/settings.rs](../../src/domain/settings.rs) の AppSettings。
 
 既存テスト宣言：[src/app/tests.rs](../../src/app/tests.rs) の single_page_wheel_ignores_control_horizontal_and_outside_input、autoscroll_is_active_only_between_start_and_stop_clicks、focus_loss_stops_active_autoscroll、wheel_settings_store_defaults_round_trips_and_stays_separate_from_session、wheel_speed_changes_normal_line_scroll_without_changing_point_input、[src/ui/viewport.rs](../../src/ui/viewport.rs) の gray_background_click_clears_and_drag_pans_in_two_axes。
+
+### PDF 内のリンク
+
+**実装確認**
+
+PDF 内のリンクにポインターを合わせると、リンク領域を薄い青で強調し、指カーソルを表示する。ツールチップには外部 URL または移動先のページ番号（1 始まり）を表示する。注釈コメントと重なる位置ではリンク先を優先する。ドラッグやパンの途中、コンテキストメニューの表示中、注釈編集や自動スクロールでホバーが抑止されている間は、リンクの強調とツールチップを表示しない。
+
+ポインターを左ボタンで押したリンク上で、クリックの移動許容範囲内に解放するとリンクを開く。テキスト選択やパンとして始まった操作では開かない。連続表示と単ページ表示の両方に対応し、内部リンクはクリックしたペインの文書で移動先ページを表示する。
+
+外部 URL は前後の空白を除去し、制御文字を含まない `http://` または `https://` に限って既定のブラウザーに渡す。スキームの大文字と小文字は区別しない。対象外のスキームや文書の範囲外を指す内部リンクは起動対象から外す。ブラウザーの起動を依頼できなかった場合は、アプリのエラー表示に日本語の案内と詳細を表示する。
+
+確認箇所：[src/pdf/mupdf_backend.rs](../../src/pdf/mupdf_backend.rs) の load_text_snapshot、link_annotation_http_url、[src/ui/viewport.rs](../../src/ui/viewport.rs) の PageViewport::interact_at、[src/app.rs](../../src/app.rs) の continuous_view、single_page_view、activate_page_link、[src/platform/mod.rs](../../src/platform/mod.rs) の open_external_url。
+
+既存テスト宣言：[src/pdf/mupdf_backend.rs](../../src/pdf/mupdf_backend.rs) の text_snapshot_extracts_only_http_urls_and_in_range_internal_links、[src/ui/viewport.rs](../../src/ui/viewport.rs) の pdf_link_hover_highlights_the_quad_and_prioritizes_the_destination_tooltip、pdf_link_activates_only_on_an_undragged_click_released_on_the_same_link、[src/app/tests.rs](../../src/app/tests.rs) の pdf_external_link_uses_url_opener_and_displays_errors_in_both_views、pdf_internal_link_jumps_in_the_clicked_split_pane_in_both_views、[src/platform/mod.rs](../../src/platform/mod.rs) の external_url_opener_rejects_unsupported_schemes_and_control_characters。
 
 ## 6. 検索と IME
 
