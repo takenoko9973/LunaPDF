@@ -221,6 +221,9 @@ impl WorkerTileKey {
 const BUFFERED_EVENT_CAPACITY: usize = 8;
 
 impl DocumentService {
+    // =================================================================
+    // ワーカーの起動と文書の再開
+    // =================================================================
     /// ドキュメント契約で必要な、単一所有者の MuPDF ワーカーを起動する。
     ///
     /// すべての MuPDF 値はこのワーカー上で生成・破棄する。呼び出し側が
@@ -287,6 +290,9 @@ impl DocumentService {
         }
     }
 
+    // =================================================================
+    // コマンドの送信とイベントの受信
+    // =================================================================
     /// ドキュメント操作をキューに入れ、所有者がまだ存在するかを返す。
     pub(crate) fn send(&self, command: DocumentCommand) -> bool {
         match command {
@@ -308,66 +314,13 @@ impl DocumentService {
         }
     }
 
-    /// ワーカー・スケジューラからキュー済みのタイルを削除する。
-    ///
-    /// チャネルのメッセージは残るが、MuPDF を呼び出す前に破棄される。
-    pub(crate) fn cancel_render(&self, request: &TileRequest) {
-        let key = WorkerTileKey::from_request(request);
-        self.scheduled_tiles
-            .lock()
-            .expect("render scheduler mutex poisoned")
-            .remove(&key);
+    pub(crate) fn try_recv(&self) -> Result<DocumentEvent, TryRecvError> {
+        self.event_receiver.try_recv()
     }
 
-    /// ワーカーが MuPDF に入る前にテキスト抽出要求を削除する。
-    pub(crate) fn cancel_text_snapshot(&self, request: &TextSnapshotRequest) {
-        cancel_scheduled_text_snapshot(&self.scheduled_text_snapshots, request);
-    }
-
-    /// 既存の所有物から取得する、診断用の瞬間的なキュー件数。
-    ///
-    /// チャネルにはキャンセル済み要求が墓標として残ることがあるため、ここで返す値は
-    /// 厳密な未処理作業量ではなく、時間変化を比較するための兆候値として扱う。
-    #[cfg(debug_assertions)]
-    pub(crate) fn diagnostics_snapshot(&self) -> WorkerQueueSnapshot {
-        WorkerQueueSnapshot {
-            foreground: self.foreground_sender.len(),
-            current_viewport: self.current_viewport_sender.len(),
-            next_viewport: self.next_viewport_sender.len(),
-            previous_viewport: self.previous_viewport_sender.len(),
-            background: self.background_sender.len(),
-            event: self.event_receiver.len(),
-            scheduled_tiles: self
-                .scheduled_tiles
-                .lock()
-                .expect("render scheduler mutex poisoned")
-                .len(),
-            scheduled_text_snapshots: self
-                .scheduled_text_snapshots
-                .lock()
-                .expect("text snapshot scheduler mutex poisoned")
-                .len(),
-        }
-    }
-
-    fn queue_text_snapshot(&self, request: TextSnapshotRequest) -> bool {
-        let key = WorkerTextKey::from_request(&request);
-        self.scheduled_text_snapshots
-            .lock()
-            .expect("text snapshot scheduler mutex poisoned")
-            .insert(key, request);
-        match self.text_snapshot_wake_sender.try_send(()) {
-            Ok(()) | Err(TrySendError::Full(())) => true,
-            Err(TrySendError::Disconnected(())) => {
-                self.scheduled_text_snapshots
-                    .lock()
-                    .expect("text snapshot scheduler mutex poisoned")
-                    .remove(&key);
-                false
-            }
-        }
-    }
-
+    // =================================================================
+    // 描画・テキスト要求の登録と取り消し
+    // =================================================================
     fn queue_render(&self, request: TileRequest) -> bool {
         let key = WorkerTileKey::from_request(&request);
         {
@@ -411,8 +364,67 @@ impl DocumentService {
         queued
     }
 
-    pub(crate) fn try_recv(&self) -> Result<DocumentEvent, TryRecvError> {
-        self.event_receiver.try_recv()
+    /// ワーカー・スケジューラからキュー済みのタイルを削除する。
+    ///
+    /// チャネルのメッセージは残るが、MuPDF を呼び出す前に破棄される。
+    pub(crate) fn cancel_render(&self, request: &TileRequest) {
+        let key = WorkerTileKey::from_request(request);
+        self.scheduled_tiles
+            .lock()
+            .expect("render scheduler mutex poisoned")
+            .remove(&key);
+    }
+
+    fn queue_text_snapshot(&self, request: TextSnapshotRequest) -> bool {
+        let key = WorkerTextKey::from_request(&request);
+        self.scheduled_text_snapshots
+            .lock()
+            .expect("text snapshot scheduler mutex poisoned")
+            .insert(key, request);
+        match self.text_snapshot_wake_sender.try_send(()) {
+            Ok(()) | Err(TrySendError::Full(())) => true,
+            Err(TrySendError::Disconnected(())) => {
+                self.scheduled_text_snapshots
+                    .lock()
+                    .expect("text snapshot scheduler mutex poisoned")
+                    .remove(&key);
+                false
+            }
+        }
+    }
+
+    /// ワーカーが MuPDF に入る前にテキスト抽出要求を削除する。
+    pub(crate) fn cancel_text_snapshot(&self, request: &TextSnapshotRequest) {
+        cancel_scheduled_text_snapshot(&self.scheduled_text_snapshots, request);
+    }
+
+    // =================================================================
+    // キューの診断情報
+    // =================================================================
+    /// 既存の所有物から取得する、診断用の瞬間的なキュー件数。
+    ///
+    /// チャネルにはキャンセル済み要求が墓標として残ることがあるため、ここで返す値は
+    /// 厳密な未処理作業量ではなく、時間変化を比較するための兆候値として扱う。
+    #[cfg(debug_assertions)]
+    pub(crate) fn diagnostics_snapshot(&self) -> WorkerQueueSnapshot {
+        WorkerQueueSnapshot {
+            foreground: self.foreground_sender.len(),
+            current_viewport: self.current_viewport_sender.len(),
+            next_viewport: self.next_viewport_sender.len(),
+            previous_viewport: self.previous_viewport_sender.len(),
+            background: self.background_sender.len(),
+            event: self.event_receiver.len(),
+            scheduled_tiles: self
+                .scheduled_tiles
+                .lock()
+                .expect("render scheduler mutex poisoned")
+                .len(),
+            scheduled_text_snapshots: self
+                .scheduled_text_snapshots
+                .lock()
+                .expect("text snapshot scheduler mutex poisoned")
+                .len(),
+        }
     }
 }
 
@@ -422,6 +434,9 @@ impl Drop for DocumentService {
     }
 }
 
+// =================================================================
+// 文書ワーカーの実行ループ
+// =================================================================
 fn run_worker(
     path: PathBuf,
     expected_version: Option<DocumentVersion>,
@@ -656,25 +671,9 @@ fn run_worker(
     }
 }
 
-/// タイル要求について最新の優先度エントリだけを取得する。
-///
-/// タイルが昇格した後も低優先度のチャネル・メッセージは安価な墓標として
-/// 残るため、昇格した要求の実行後に MuPDF へ到達させてはならない。
-fn take_scheduled_render(
-    scheduled_tiles: &Mutex<HashMap<WorkerTileKey, RenderPriority>>,
-    request: &TileRequest,
-) -> bool {
-    let key = WorkerTileKey::from_request(request);
-    let mut scheduled = scheduled_tiles
-        .lock()
-        .expect("render scheduler mutex poisoned");
-    let request_is_current = scheduled.get(&key) == Some(&request.priority);
-    if request_is_current {
-        scheduled.remove(&key);
-    }
-    request_is_current
-}
-
+// =================================================================
+// 要求の優先順位とキャンセル済み要求の除外
+// =================================================================
 fn next_worker_command(channels: &WorkerChannels) -> Option<DocumentCommand> {
     loop {
         // 複数のキューが 2 回の MuPDF 操作の間に準備完了しても、各ノンブロッキング
@@ -721,6 +720,25 @@ fn next_worker_command(channels: &WorkerChannels) -> Option<DocumentCommand> {
             recv(channels.background) -> command => return command.ok(),
         }
     }
+}
+
+/// タイル要求について最新の優先度エントリだけを取得する。
+///
+/// タイルが昇格した後も低優先度のチャネル・メッセージは安価な墓標として
+/// 残るため、昇格した要求の実行後に MuPDF へ到達させてはならない。
+fn take_scheduled_render(
+    scheduled_tiles: &Mutex<HashMap<WorkerTileKey, RenderPriority>>,
+    request: &TileRequest,
+) -> bool {
+    let key = WorkerTileKey::from_request(request);
+    let mut scheduled = scheduled_tiles
+        .lock()
+        .expect("render scheduler mutex poisoned");
+    let request_is_current = scheduled.get(&key) == Some(&request.priority);
+    if request_is_current {
+        scheduled.remove(&key);
+    }
+    request_is_current
 }
 
 fn take_scheduled_text_snapshot(
@@ -778,6 +796,9 @@ fn next_command(
     }
 }
 
+// =================================================================
+// 検索・ハイライト一覧の世代確認
+// =================================================================
 fn search_generation_is_current(active_generation: u64, request_generation: u64) -> bool {
     active_generation == request_generation
 }
@@ -786,6 +807,9 @@ fn highlight_index_generation_is_current(active_generation: u64, request_generat
     active_generation == request_generation
 }
 
+// =================================================================
+// 文書の読み込み結果と失敗の通知
+// =================================================================
 fn send_opened_info(
     backend: &MuPdfBackend,
     expected_version: Option<DocumentVersion>,

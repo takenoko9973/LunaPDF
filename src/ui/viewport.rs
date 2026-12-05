@@ -148,6 +148,9 @@ pub(crate) struct PageInteractionInput<'a> {
 }
 
 impl PageViewport {
+    // =================================================================
+    // ページタイルと検索結果の描画
+    // =================================================================
     /// ページ相対のラスタ位置に1つのタイルを描画する。
     pub(crate) fn paint_tile(
         ui: &Ui,
@@ -200,6 +203,9 @@ impl PageViewport {
         }
     }
 
+    // =================================================================
+    // ページと余白のポインター操作
+    // =================================================================
     /// 1つの論理 PDF ページの選択操作とオーバーレイを処理する。
     pub(crate) fn interact_at(
         &mut self,
@@ -316,7 +322,7 @@ impl PageViewport {
         let secondary_released_here =
             secondary_released && secondary_position.is_some_and(contains_pointer);
         if secondary_released_here {
-            let selection_available = response_hit.is_some_and(|hit| hit.inside_selection);
+            let selection_available = response_hit.is_some_and(PagePointHit::inside_selection);
             let annotation_hits =
                 response_hit.map_or(&[][..], |hit| hit.annotations(annotation_page));
             if selection_available || !annotation_hits.is_empty() {
@@ -379,7 +385,7 @@ impl PageViewport {
                     link: link.clone(),
                     origin,
                 });
-            self.clear_selection_on_click = selection.is_some() && !hit.inside_selection;
+            self.clear_selection_on_click = selection.is_some() && !hit.inside_selection();
             self.blank_pan = match press_kind {
                 PagePressKind::Blank => Some(BlankPanState::new(
                     PrimaryPressSource::Page(page_index),
@@ -608,6 +614,9 @@ impl PageViewport {
         self.blank_pan = None;
     }
 
+    // =================================================================
+    // ドラッグ選択範囲の描画
+    // =================================================================
     fn paint_drag_preview(
         &self,
         ui: &Ui,
@@ -640,6 +649,9 @@ impl PageViewport {
     }
 }
 
+// =================================================================
+// ポインター位置のヒット判定
+// =================================================================
 fn page_hover_is_allowed(
     externally_suppressed: bool,
     selection_drag_active: bool,
@@ -652,8 +664,10 @@ fn page_hover_is_allowed(
 
 struct PagePointHit<'a> {
     point: PagePoint,
+    page_index: usize,
     link: Option<&'a PageLink>,
-    inside_selection: bool,
+    selection: Option<&'a SelectionSnapshot>,
+    inside_selection: OnceCell<bool>,
     annotations: OnceCell<Vec<&'a AnnotationSnapshot>>,
     kind: OnceCell<PagePressKind>,
 }
@@ -663,16 +677,25 @@ impl<'a> PagePointHit<'a> {
         point: PagePoint,
         page_index: usize,
         text: Option<&'a TextPageSnapshot>,
-        selection: Option<&SelectionSnapshot>,
+        selection: Option<&'a SelectionSnapshot>,
     ) -> Self {
         Self {
             point,
+            page_index,
             link: text.and_then(|snapshot| snapshot.link_at(point)),
-            inside_selection: selection
-                .is_some_and(|selection| selection_contains_point(selection, page_index, point)),
+            selection,
+            inside_selection: OnceCell::new(),
             annotations: OnceCell::new(),
             kind: OnceCell::new(),
         }
+    }
+
+    fn inside_selection(&self) -> bool {
+        *self.inside_selection.get_or_init(|| {
+            self.selection.is_some_and(|selection| {
+                selection_contains_point(selection, self.page_index, self.point)
+            })
+        })
     }
 
     fn annotations(&self, page: Option<&'a AnnotationPageSnapshot>) -> &[&'a AnnotationSnapshot] {
@@ -694,7 +717,7 @@ impl<'a> PagePointHit<'a> {
             if self.link.is_some() {
                 return PagePressKind::Link;
             }
-            if self.inside_selection {
+            if self.inside_selection() {
                 return PagePressKind::Selection;
             }
             let Some(text_snapshot) = text_snapshot else {
@@ -741,6 +764,9 @@ impl<'a> PagePointHit<'a> {
     }
 }
 
+// =================================================================
+// クリック・ドラッグの判定と余白のパン
+// =================================================================
 #[cfg(test)]
 fn classify_page_press(
     page_index: usize,
@@ -774,6 +800,12 @@ fn glyph_hit_tolerance_in_page_points(
     logical_tolerance * page_units_per_screen_x.max(page_units_per_screen_y)
 }
 
+fn selection_drag_exceeds_threshold(origin: Pos2, current: Pos2, threshold: f32) -> bool {
+    // このしきい値は egui の論理ポイントによるクリック許容値なので、ネイティブ DPI と
+    // アプリケーションのズーム設定をまたいでも判定が一貫する。
+    origin.distance_sq(current) > threshold * threshold
+}
+
 fn update_blank_pan(
     pan: &mut BlankPanState,
     pointer_position: Pos2,
@@ -794,12 +826,9 @@ fn update_blank_pan(
     (delta != Vec2::ZERO).then_some(delta)
 }
 
-fn selection_drag_exceeds_threshold(origin: Pos2, current: Pos2, threshold: f32) -> bool {
-    // このしきい値は egui の論理ポイントによるクリック許容値なので、ネイティブ DPI と
-    // アプリケーションのズーム設定をまたいでも判定が一貫する。
-    origin.distance_sq(current) > threshold * threshold
-}
-
+// =================================================================
+// ページ座標から画面への描画と座標変換
+// =================================================================
 /// ラスタタイルのデバイスピクセル範囲を正規化されたページ画面座標へ対応付ける。
 pub(crate) fn screen_rect_for_tile(page_screen_rect: Rect, tile: &RenderedTile) -> Rect {
     let page_pixel_width = tile.page_pixel_width as f32;

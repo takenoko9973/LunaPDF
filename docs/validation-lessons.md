@@ -1,6 +1,6 @@
 # 検証事例の参照
 
-GUI実機受入または性能受入が明示された場合は、この文書から対象に関係する過去の事例と制約を参照する。通常の検証範囲は[検証マトリクス](../docs/tasks/development-environment/verification-matrix.md)、Dev Containerの選択・コマンドは[開発環境の運用手順](../docs/development-workflow.md)を参照する。
+GUI実機受入または性能受入が明示された場合は、この文書から対象に関係する過去の事例と制約を参照する。通常の検証範囲は[検証マトリクス](verification-matrix.md)、Dev Containerの選択・コマンドは[開発環境の運用手順](development-workflow.md)を参照する。
 
 以下の本文は各記録時点の検証経験と証拠範囲を残す履歴であり、現在の通常検証手段を定めない。過去の記録本文は変更せず、当時の対象と記載された証拠の範囲で扱う。
 

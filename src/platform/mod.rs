@@ -37,9 +37,44 @@ pub(crate) fn open_external_url(url: &str) -> io::Result<()> {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn line_scroll_speed(percent: u16) -> f32 {
+    windows::wheel::line_scroll_speed(percent)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn line_scroll_speed(percent: u16) -> f32 {
+    let native_line_scroll_speed = eframe::egui::InputOptions::default().line_scroll_speed;
+    native_line_scroll_speed * f32::from(percent) / 100.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_document_path_normalizes_an_existing_file_after_rename() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = canonical_document_path(directory.path()).unwrap();
+        let original = root.join("original.pdf");
+        let renamed = root.join("renamed.pdf");
+        std::fs::create_dir(root.join("nested")).unwrap();
+        std::fs::write(&original, b"pdf").unwrap();
+
+        assert_eq!(
+            canonical_document_path(&directory.path().join("nested/../original.pdf")).unwrap(),
+            original
+        );
+        std::fs::rename(&original, &renamed).unwrap();
+        assert_eq!(
+            canonical_document_path(&directory.path().join("nested/../renamed.pdf")).unwrap(),
+            renamed
+        );
+        assert_eq!(
+            canonical_document_path(&original).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
 
     #[test]
     fn external_url_opener_rejects_unsupported_schemes_and_control_characters() {
@@ -60,15 +95,4 @@ mod tests {
             Some("HtTpS://example.com/document.pdf#page=2")
         );
     }
-}
-
-#[cfg(windows)]
-pub(crate) fn line_scroll_speed(percent: u16) -> f32 {
-    windows::wheel::line_scroll_speed(percent)
-}
-
-#[cfg(not(windows))]
-pub(crate) fn line_scroll_speed(percent: u16) -> f32 {
-    let native_line_scroll_speed = eframe::egui::InputOptions::default().line_scroll_speed;
-    native_line_scroll_speed * f32::from(percent) / 100.0
 }

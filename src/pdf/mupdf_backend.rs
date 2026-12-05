@@ -119,6 +119,9 @@ struct ExpectedAnnotationState {
 }
 
 impl MuPdfBackend {
+    // =================================================================
+    // 文書を開く・再読み込み・参照先の更新
+    // =================================================================
     /// PDF を開き、所有ワーカー上で軽量なページ形状を読み取る。
     pub(super) fn open(path: PathBuf) -> Result<Self> {
         let version_before_open = read_document_version(&path)?;
@@ -158,6 +161,15 @@ impl MuPdfBackend {
         })
     }
 
+    /// 外部更新を完全に検証してから入れ替える。失敗時は呼び出し側の表示を維持する。
+    pub(super) fn reload(&mut self, path: PathBuf) -> Result<DocumentInfo> {
+        let mut replacement = Self::open(path)?;
+        replacement.revision = self.revision.wrapping_add(1);
+        let info = replacement.info()?;
+        *self = replacement;
+        Ok(info)
+    }
+
     /// 同一 file identity を保った名前変更だけを新しい保存先へ反映する。
     pub(super) fn rebind_path(&mut self, path: PathBuf) -> Result<DocumentInfo> {
         let previous_path = self.path.clone();
@@ -185,88 +197,9 @@ impl MuPdfBackend {
         }
     }
 
-    /// 外部更新を完全に検証してから入れ替える。失敗時は呼び出し側の表示を維持する。
-    pub(super) fn reload(&mut self, path: PathBuf) -> Result<DocumentInfo> {
-        let mut replacement = Self::open(path)?;
-        replacement.revision = self.revision.wrapping_add(1);
-        let info = replacement.info()?;
-        *self = replacement;
-        Ok(info)
-    }
-
-    /// Save As は現在の関連付け先を変更せず、編集中の版だけを新規ファイルへ書き出す。
-    pub(super) fn save_as(
-        &self,
-        path: &Path,
-        expected_destination: Option<DocumentVersion>,
-    ) -> Result<()> {
-        ensure!(
-            path != self.path,
-            "Save As destination must differ from the source PDF"
-        );
-        let source_version = read_document_version(&self.path)?;
-        let destination_version = read_optional_document_version(path)?;
-        ensure!(
-            !same_file_identity(destination_version, source_version),
-            "Save As destination identifies the source PDF"
-        );
-        ensure!(
-            destination_version == expected_destination,
-            "Save As destination changed before writing"
-        );
-        let parent = path
-            .parent()
-            .context("Save As destination has no parent directory")?;
-        let named_temp = TempFileBuilder::new()
-            .prefix(".lunapdf-save-as-")
-            .suffix(".pdf")
-            .tempfile_in(parent)
-            .with_context(|| {
-                format!(
-                    "failed to create temporary Save As PDF in {}",
-                    parent.display()
-                )
-            })?;
-        let temp_path = named_temp.into_temp_path();
-        let name = temp_path
-            .to_str()
-            .context("MuPDF cannot save a path that is not valid Unicode")?;
-        let mut options = PdfWriteOptions::default();
-        options
-            .set_incremental(false)
-            .set_encryption(Encryption::Keep);
-        if let Err(error) = self
-            .document
-            .save_with_options(name, options)
-            .with_context(|| format!("failed to save PDF copy: {}", path.display()))
-        {
-            return Err(cleanup_temp_after_error(temp_path, error));
-        }
-        if let Err(error) = sync_file(&temp_path) {
-            return Err(cleanup_temp_after_error(temp_path, error));
-        }
-        let saved = match PdfDocument::open(name).context("saved PDF copy could not be reopened") {
-            Ok(saved) => saved,
-            Err(error) => return Err(cleanup_temp_after_error(temp_path, error)),
-        };
-        if let Err(error) = verify_saved_document(
-            &saved,
-            self.page_bounds.len(),
-            highlight_count(&self.document)?,
-            &self.pending_edits,
-        ) {
-            return Err(cleanup_temp_after_error(temp_path, error));
-        }
-        drop(saved);
-
-        // パスを再確認してからinstallする。取得時に存在しなかった保存先を第三者が
-        // 作成した場合も、既存ファイルの上書きと同じく拒否する。
-        if let Err(error) = ensure_destination_version(path, expected_destination) {
-            return Err(cleanup_temp_after_error(temp_path, error));
-        }
-        install_save_as_temp(temp_path, path, expected_destination.is_some())
-    }
-
+    // =================================================================
+    // 文書情報とアウトライン
+    // =================================================================
     pub(super) fn info(&self) -> Result<DocumentInfo> {
         Ok(DocumentInfo {
             path: self.path.clone(),
@@ -298,6 +231,9 @@ impl MuPdfBackend {
             .collect())
     }
 
+    // =================================================================
+    // ページ検索とテキスト選択
+    // =================================================================
     /// ページ単位で検索し、ページ処理の間にフォアグラウンド描画を実行できるようにする。
     pub(super) fn search_page(
         &mut self,
@@ -347,6 +283,52 @@ impl MuPdfBackend {
         })
     }
 
+    /// 現在表示中の 1 ページについて Rust 所有のテキストスナップショットを抽出する。
+    pub(super) fn text_snapshot(
+        &self,
+        request: TextSnapshotRequest,
+    ) -> Result<Option<TextPageSnapshot>> {
+        // 注釈の変更がキュー済みの抽出処理を追い越すことがある。UI はリビジョンで
+        // スナップショットを識別するため、古い処理は割り当て前に破棄する。
+        if request.expected_revision != self.revision {
+            return Ok(None);
+        }
+        load_text_snapshot(&self.document, request, self.page_bounds.len()).map(Some)
+    }
+
+    pub(super) fn select(
+        &self,
+        page_index: usize,
+        generation: u64,
+        start: PagePoint,
+        end: PagePoint,
+    ) -> Result<SelectionSnapshot> {
+        let page = self
+            .document
+            .load_pdf_page(page_number(page_index, self.page_bounds.len())?)?;
+        let extraction_started = Instant::now();
+        let (glyphs, _) = extract_page_text(&page)?;
+        let extraction_time = extraction_started.elapsed();
+        // ドラッグプレビューは既にポインター位置をスナップショットの字形へ解決している。
+        // ここで MuPDF の点選択を再実行すると端点の字形が除外されるため、確定表示、コピー、
+        // Highlight は全て同じ範囲から導出する。
+        let selected = selected_glyphs(&glyphs, start, end).unwrap_or_default();
+        let mut selection_quads = Vec::new();
+        for_each_selection_quad(selected, |quad| selection_quads.push(quad));
+
+        Ok(SelectionSnapshot {
+            page_index,
+            generation,
+            text: selection_text(selected),
+            display_quads: selection_quads.clone(),
+            quads: selection_quads,
+            extraction_time,
+        })
+    }
+
+    // =================================================================
+    // サムネイル・タイル・印刷のレンダリング
+    // =================================================================
     /// 同じ注釈付きタイル経路を使って、上限付きのページ全体画像を描画する。
     pub(super) fn render_thumbnail(
         &mut self,
@@ -573,19 +555,9 @@ impl MuPdfBackend {
             .list)
     }
 
-    /// 現在表示中の 1 ページについて Rust 所有のテキストスナップショットを抽出する。
-    pub(super) fn text_snapshot(
-        &self,
-        request: TextSnapshotRequest,
-    ) -> Result<Option<TextPageSnapshot>> {
-        // 注釈の変更がキュー済みの抽出処理を追い越すことがある。UI はリビジョンで
-        // スナップショットを識別するため、古い処理は割り当て前に破棄する。
-        if request.expected_revision != self.revision {
-            return Ok(None);
-        }
-        load_text_snapshot(&self.document, request, self.page_bounds.len()).map(Some)
-    }
-
+    // =================================================================
+    // ページ注釈とハイライト一覧の取得
+    // =================================================================
     /// リビジョンに束縛された 1 ページ分の編集可能な注釈メタデータを読み取る。
     pub(super) fn annotation_page(
         &self,
@@ -682,36 +654,9 @@ impl MuPdfBackend {
         }))
     }
 
-    pub(super) fn select(
-        &self,
-        page_index: usize,
-        generation: u64,
-        start: PagePoint,
-        end: PagePoint,
-    ) -> Result<SelectionSnapshot> {
-        let page = self
-            .document
-            .load_pdf_page(page_number(page_index, self.page_bounds.len())?)?;
-        let extraction_started = Instant::now();
-        let (glyphs, _) = extract_page_text(&page)?;
-        let extraction_time = extraction_started.elapsed();
-        // ドラッグプレビューは既にポインター位置をスナップショットの字形へ解決している。
-        // ここで MuPDF の点選択を再実行すると端点の字形が除外されるため、確定表示、コピー、
-        // Highlight は全て同じ範囲から導出する。
-        let selected = selected_glyphs(&glyphs, start, end).unwrap_or_default();
-        let mut selection_quads = Vec::new();
-        for_each_selection_quad(selected, |quad| selection_quads.push(quad));
-
-        Ok(SelectionSnapshot {
-            page_index,
-            generation,
-            text: selection_text(selected),
-            display_quads: selection_quads.clone(),
-            quads: selection_quads,
-            extraction_time,
-        })
-    }
-
+    // =================================================================
+    // 注釈の作成・更新・削除
+    // =================================================================
     /// メモリ上に 1 つの Highlight を作成し、座標や順序を調べずにこの操作を Undo するために
     /// 必要な MuPDF の正確な識別子を返す。
     pub(super) fn create_highlight(
@@ -943,6 +888,39 @@ impl MuPdfBackend {
         ))
     }
 
+    // =================================================================
+    // 注釈編集のロールバックと取り消し
+    // =================================================================
+    /// 保存されていないアプリケーション編集のうち、最新のものだけを Undo する。
+    ///
+    /// Create は正確な xref で反転する。Update と delete は変更前の PDF スナップショットを
+    /// 復元し、不完全なアプリケーションモデルから外部の外観ストリームやメタデータを再構築
+    /// しない。
+    pub(super) fn undo(&mut self, action: EditAction) -> Result<()> {
+        let pending = self
+            .pending_edits
+            .last()
+            .context("there is no unsaved application edit to undo")?;
+        ensure!(
+            pending.action == action,
+            "edit action is not the latest unsaved application edit"
+        );
+        let undo = pending.undo.clone();
+        match undo {
+            UndoEdit::DeleteCreatedAnnotation(id) => {
+                self.validate_highlight_target(id)?;
+                self.apply_annotation_delete(id)?;
+            }
+            UndoEdit::RestoreDocument(bytes) => {
+                self.restore_document_snapshot(&bytes)?;
+            }
+        }
+        self.pending_edits.pop();
+        self.display_list = None;
+        self.revision += 1;
+        Ok(())
+    }
+
     fn document_snapshot_for_undo(&self) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         let mut options = PdfWriteOptions::default();
@@ -987,36 +965,9 @@ impl MuPdfBackend {
         }
     }
 
-    /// 保存されていないアプリケーション編集のうち、最新のものだけを Undo する。
-    ///
-    /// Create は正確な xref で反転する。Update と delete は変更前の PDF スナップショットを
-    /// 復元し、不完全なアプリケーションモデルから外部の外観ストリームやメタデータを再構築
-    /// しない。
-    pub(super) fn undo(&mut self, action: EditAction) -> Result<()> {
-        let pending = self
-            .pending_edits
-            .last()
-            .context("there is no unsaved application edit to undo")?;
-        ensure!(
-            pending.action == action,
-            "edit action is not the latest unsaved application edit"
-        );
-        let undo = pending.undo.clone();
-        match undo {
-            UndoEdit::DeleteCreatedAnnotation(id) => {
-                self.validate_highlight_target(id)?;
-                self.apply_annotation_delete(id)?;
-            }
-            UndoEdit::RestoreDocument(bytes) => {
-                self.restore_document_snapshot(&bytes)?;
-            }
-        }
-        self.pending_edits.pop();
-        self.display_list = None;
-        self.revision += 1;
-        Ok(())
-    }
-
+    // =================================================================
+    // 文書の保存と名前を付けて保存
+    // =================================================================
     /// メモリ上の PDF を保存し、まず MuPDF の安全な増分経路を選択する。
     ///
     /// 全書き換えが必要なドキュメントは同じディレクトリの一時 PDF に書き込み、そこで検証する。
@@ -1029,6 +980,79 @@ impl MuPdfBackend {
         } else {
             self.save_full_rewrite()
         }
+    }
+
+    /// Save As は現在の関連付け先を変更せず、編集中の版だけを新規ファイルへ書き出す。
+    pub(super) fn save_as(
+        &self,
+        path: &Path,
+        expected_destination: Option<DocumentVersion>,
+    ) -> Result<()> {
+        ensure!(
+            path != self.path,
+            "Save As destination must differ from the source PDF"
+        );
+        let source_version = read_document_version(&self.path)?;
+        let destination_version = read_optional_document_version(path)?;
+        ensure!(
+            !same_file_identity(destination_version, source_version),
+            "Save As destination identifies the source PDF"
+        );
+        ensure!(
+            destination_version == expected_destination,
+            "Save As destination changed before writing"
+        );
+        let parent = path
+            .parent()
+            .context("Save As destination has no parent directory")?;
+        let named_temp = TempFileBuilder::new()
+            .prefix(".lunapdf-save-as-")
+            .suffix(".pdf")
+            .tempfile_in(parent)
+            .with_context(|| {
+                format!(
+                    "failed to create temporary Save As PDF in {}",
+                    parent.display()
+                )
+            })?;
+        let temp_path = named_temp.into_temp_path();
+        let name = temp_path
+            .to_str()
+            .context("MuPDF cannot save a path that is not valid Unicode")?;
+        let mut options = PdfWriteOptions::default();
+        options
+            .set_incremental(false)
+            .set_encryption(Encryption::Keep);
+        if let Err(error) = self
+            .document
+            .save_with_options(name, options)
+            .with_context(|| format!("failed to save PDF copy: {}", path.display()))
+        {
+            return Err(cleanup_temp_after_error(temp_path, error));
+        }
+        if let Err(error) = sync_file(&temp_path) {
+            return Err(cleanup_temp_after_error(temp_path, error));
+        }
+        let saved = match PdfDocument::open(name).context("saved PDF copy could not be reopened") {
+            Ok(saved) => saved,
+            Err(error) => return Err(cleanup_temp_after_error(temp_path, error)),
+        };
+        if let Err(error) = verify_saved_document(
+            &saved,
+            self.page_bounds.len(),
+            highlight_count(&self.document)?,
+            &self.pending_edits,
+        ) {
+            return Err(cleanup_temp_after_error(temp_path, error));
+        }
+        drop(saved);
+
+        // パスを再確認してからinstallする。取得時に存在しなかった保存先を第三者が
+        // 作成した場合も、既存ファイルの上書きと同じく拒否する。
+        if let Err(error) = ensure_destination_version(path, expected_destination) {
+            return Err(cleanup_temp_after_error(temp_path, error));
+        }
+        install_save_as_temp(temp_path, path, expected_destination.is_some())
     }
 
     fn should_save_incrementally(&self) -> bool {
@@ -1206,46 +1230,59 @@ impl MuPdfBackend {
     }
 }
 
-#[cfg(any(windows, test))]
-fn print_transform(bounds: PageRect, scale: f32, rotation: PdfRotation) -> Result<(Matrix, IRect)> {
+// =================================================================
+// ファイルの同一性とバージョン確認
+// =================================================================
+pub(crate) fn read_document_version(path: &Path) -> Result<DocumentVersion> {
+    // ハンドルベースのメタデータは Windows のボリューム ID とファイル ID を提供する。
+    // パスのみのメタデータではこれらが欠落し、同じサイズのパス置換を検出できない場合がある。
+    let file = fs::File::open(path)
+        .with_context(|| format!("failed to open PDF metadata: {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("failed to read PDF metadata: {}", path.display()))?;
+    let (identity_primary, identity_secondary) = file_identity(&file, &metadata)?;
+    Ok(DocumentVersion {
+        identity_primary,
+        identity_secondary,
+        length: metadata.len(),
+        modified: metadata
+            .modified()
+            .with_context(|| format!("failed to read PDF modification time: {}", path.display()))?,
+    })
+}
+
+#[cfg(unix)]
+fn file_identity(_file: &fs::File, metadata: &fs::Metadata) -> Result<(u64, u64)> {
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn file_identity(file: &fs::File, _metadata: &fs::Metadata) -> Result<(u64, u64)> {
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    // 安全性: `file` は有効なオープンハンドルを所有し、`information` はこの同期 Windows API
+    // 呼び出しの期間中、書き込み可能なままである。
+    let succeeded = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) };
     ensure!(
-        bounds.width().is_finite()
-            && bounds.height().is_finite()
-            && bounds.width() > 0.0
-            && bounds.height() > 0.0,
-        "print page bounds must be finite and positive"
+        succeeded != 0,
+        "failed to query the Windows PDF file identity: {}",
+        std::io::Error::last_os_error()
     );
-    let transform = match rotation {
-        PdfRotation::None => Matrix::new_scale(scale, scale),
-        // MuPDFの表示座標は左上原点・Y下向きなので、正角度を時計回りとして扱う。
-        // 平行移動は回転後の最小座標を0へ戻し、PrintLayoutの帯座標と一致させる。
-        PdfRotation::Clockwise90 => Matrix::new(
-            0.0,
-            scale,
-            -scale,
-            0.0,
-            bounds.y1 * scale,
-            -bounds.x0 * scale,
-        ),
-        PdfRotation::Clockwise270 => Matrix::new(
-            0.0,
-            -scale,
-            scale,
-            0.0,
-            -bounds.y0 * scale,
-            bounds.x1 * scale,
-        ),
-    };
-    let page_pixel_bounds = Rect::new(bounds.x0, bounds.y0, bounds.x1, bounds.y1)
-        .transform(&transform)
-        .round();
+
+    // Windows は永続的な 64 ビットファイルインデックスを 2 つの DWORD に分割する。
+    // 同じサイズのパス置換も検出できるよう、完全な値を保持する。
+    let file_index =
+        (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow);
+    Ok((u64::from(information.dwVolumeSerialNumber), file_index))
+}
+
+/// MuPDF の `open`・`read` 処理と競合するパス置換またはインプレース書き込みを拒否する。
+fn stable_open_version(before: DocumentVersion, after: DocumentVersion) -> Result<DocumentVersion> {
     ensure!(
-        page_pixel_bounds.x0 <= page_pixel_bounds.x1
-            && page_pixel_bounds.y0 <= page_pixel_bounds.y1
-            && !page_pixel_bounds.is_empty(),
-        "MuPDF returned an empty rotated print page"
+        before == after,
+        "the PDF changed while LunaPDF was opening it"
     );
-    Ok((transform, page_pixel_bounds))
+    Ok(after)
 }
 
 fn ensure_current_version(path: &Path, expected: DocumentVersion) -> Result<()> {
@@ -1285,6 +1322,9 @@ fn ensure_destination_version(
     Ok(())
 }
 
+// =================================================================
+// 一時ファイルの同期・保存の検証・置換
+// =================================================================
 /// このワーカーが開いたバージョンと元ファイルが一致している間だけ置換する。
 ///
 /// 比較によって `rename` をファイルシステムの比較交換にはできないが、`persist` の
@@ -1335,45 +1375,6 @@ fn replace_temp_file(temp_path: TempPath, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
-fn install_save_as_temp(
-    temp_path: TempPath,
-    destination: &Path,
-    _replace_existing: bool,
-) -> Result<()> {
-    replace_temp_file(temp_path, destination)
-}
-
-#[cfg(windows)]
-fn install_save_as_temp(
-    temp_path: TempPath,
-    destination: &Path,
-    replace_existing: bool,
-) -> Result<()> {
-    if replace_existing {
-        return replace_temp_file(temp_path, destination);
-    }
-    let replacement = match temp_path.keep() {
-        Ok(path) => path,
-        Err(tempfile::PathPersistError { error, path }) => {
-            return Err(cleanup_temp_after_error(
-                path,
-                anyhow!("failed to prepare temporary PDF for Save As: {error}"),
-            ));
-        }
-    };
-    if let Err(error) = fs::rename(&replacement, destination) {
-        return cleanup_kept_temp_after_error(
-            &replacement,
-            anyhow!(
-                "failed to create Save As destination {}: {error}",
-                destination.display()
-            ),
-        );
-    }
-    Ok(())
-}
-
 #[cfg(windows)]
 fn replace_temp_file(temp_path: TempPath, destination: &Path) -> Result<()> {
     let replacement = match temp_path.keep() {
@@ -1417,6 +1418,45 @@ fn replace_temp_file(temp_path: TempPath, destination: &Path) -> Result<()> {
     cleanup_kept_temp_after_error(&replacement, error)
 }
 
+#[cfg(not(windows))]
+fn install_save_as_temp(
+    temp_path: TempPath,
+    destination: &Path,
+    _replace_existing: bool,
+) -> Result<()> {
+    replace_temp_file(temp_path, destination)
+}
+
+#[cfg(windows)]
+fn install_save_as_temp(
+    temp_path: TempPath,
+    destination: &Path,
+    replace_existing: bool,
+) -> Result<()> {
+    if replace_existing {
+        return replace_temp_file(temp_path, destination);
+    }
+    let replacement = match temp_path.keep() {
+        Ok(path) => path,
+        Err(tempfile::PathPersistError { error, path }) => {
+            return Err(cleanup_temp_after_error(
+                path,
+                anyhow!("failed to prepare temporary PDF for Save As: {error}"),
+            ));
+        }
+    };
+    if let Err(error) = fs::rename(&replacement, destination) {
+        return cleanup_kept_temp_after_error(
+            &replacement,
+            anyhow!(
+                "failed to create Save As destination {}: {error}",
+                destination.display()
+            ),
+        );
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn wide_path(path: &Path) -> Result<Vec<u16>> {
     let mut wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
@@ -1427,19 +1467,6 @@ fn wide_path(path: &Path) -> Result<Vec<u16>> {
     );
     wide.push(0);
     Ok(wide)
-}
-
-#[cfg(windows)]
-fn cleanup_kept_temp_after_error(path: &Path, error: anyhow::Error) -> Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Err(error),
-        // ReplaceFileW はマージまたは移動のエラーを報告しながら置換ファイルを消費することがある。
-        // 一時ファイルが見つからないというクリーンアップ結果で最初のエラーを隠してはならない。
-        Err(cleanup_error) if cleanup_error.kind() == std::io::ErrorKind::NotFound => Err(error),
-        Err(cleanup_error) => Err(anyhow!(
-            "{error:#}; additionally failed to remove temporary PDF: {cleanup_error}"
-        )),
-    }
 }
 
 fn verify_saved_document(
@@ -1490,6 +1517,19 @@ fn sync_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn cleanup_kept_temp_after_error(path: &Path, error: anyhow::Error) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Err(error),
+        // ReplaceFileW はマージまたは移動のエラーを報告しながら置換ファイルを消費することがある。
+        // 一時ファイルが見つからないというクリーンアップ結果で最初のエラーを隠してはならない。
+        Err(cleanup_error) if cleanup_error.kind() == std::io::ErrorKind::NotFound => Err(error),
+        Err(cleanup_error) => Err(anyhow!(
+            "{error:#}; additionally failed to remove temporary PDF: {cleanup_error}"
+        )),
+    }
+}
+
 fn cleanup_temp_after_error(temp_path: TempPath, error: anyhow::Error) -> anyhow::Error {
     match temp_path.close() {
         Ok(()) => error,
@@ -1499,32 +1539,96 @@ fn cleanup_temp_after_error(temp_path: TempPath, error: anyhow::Error) -> anyhow
     }
 }
 
-pub(crate) fn read_document_version(path: &Path) -> Result<DocumentVersion> {
-    // ハンドルベースのメタデータは Windows のボリューム ID とファイル ID を提供する。
-    // パスのみのメタデータではこれらが欠落し、同じサイズのパス置換を検出できない場合がある。
-    let file = fs::File::open(path)
-        .with_context(|| format!("failed to open PDF metadata: {}", path.display()))?;
-    let metadata = file
-        .metadata()
-        .with_context(|| format!("failed to read PDF metadata: {}", path.display()))?;
-    let (identity_primary, identity_secondary) = file_identity(&file, &metadata)?;
-    Ok(DocumentVersion {
-        identity_primary,
-        identity_secondary,
-        length: metadata.len(),
-        modified: metadata
-            .modified()
-            .with_context(|| format!("failed to read PDF modification time: {}", path.display()))?,
-    })
+// =================================================================
+// ページ境界とアウトラインの読み込み
+// =================================================================
+fn load_page_bounds(document: &PdfDocument) -> Result<Vec<PageRect>> {
+    let page_count =
+        usize::try_from(document.page_count()?).context("MuPDF returned a negative page count")?;
+    let mut page_bounds = Vec::with_capacity(page_count);
+    for page_index in 0..page_count {
+        let page = document.load_pdf_page(page_number(page_index, page_count)?)?;
+        // MuPDF の Page::bounds は PDF の継承可能な /Rotate (0/90/180/270) を反映する。
+        // したがって印刷候補の追加回転は、この最終表示寸法に対する0/90/270だけでよく、
+        // intrinsic Rotate=180 を追加候補として二重に適用してはならない。
+        let bounds = page.bounds()?;
+        page_bounds.push(PageRect {
+            x0: bounds.x0,
+            y0: bounds.y0,
+            x1: bounds.x1,
+            y1: bounds.y1,
+        });
+    }
+    Ok(page_bounds)
 }
 
-/// MuPDF の `open`・`read` 処理と競合するパス置換またはインプレース書き込みを拒否する。
-fn stable_open_version(before: DocumentVersion, after: DocumentVersion) -> Result<DocumentVersion> {
+fn outline_item(outline: Outline, page_count: usize) -> OutlineItem {
+    let page_index = outline
+        .dest
+        .and_then(|destination| usize::try_from(destination.loc.page_number).ok())
+        .filter(|page_index| *page_index < page_count);
+    OutlineItem {
+        title: outline.title,
+        page_index,
+        children: outline
+            .down
+            .into_iter()
+            .map(|child| outline_item(child, page_count))
+            .collect(),
+    }
+}
+
+fn page_number(page_index: usize, page_count: usize) -> Result<i32> {
     ensure!(
-        before == after,
-        "the PDF changed while LunaPDF was opening it"
+        page_index < page_count,
+        "page index {page_index} is outside the document's {page_count} pages"
     );
-    Ok(after)
+    i32::try_from(page_index).context("page index exceeds MuPDF's supported range")
+}
+
+// =================================================================
+// 印刷・タイルの座標と画素の変換
+// =================================================================
+#[cfg(any(windows, test))]
+fn print_transform(bounds: PageRect, scale: f32, rotation: PdfRotation) -> Result<(Matrix, IRect)> {
+    ensure!(
+        bounds.width().is_finite()
+            && bounds.height().is_finite()
+            && bounds.width() > 0.0
+            && bounds.height() > 0.0,
+        "print page bounds must be finite and positive"
+    );
+    let transform = match rotation {
+        PdfRotation::None => Matrix::new_scale(scale, scale),
+        // MuPDFの表示座標は左上原点・Y下向きなので、正角度を時計回りとして扱う。
+        // 平行移動は回転後の最小座標を0へ戻し、PrintLayoutの帯座標と一致させる。
+        PdfRotation::Clockwise90 => Matrix::new(
+            0.0,
+            scale,
+            -scale,
+            0.0,
+            bounds.y1 * scale,
+            -bounds.x0 * scale,
+        ),
+        PdfRotation::Clockwise270 => Matrix::new(
+            0.0,
+            -scale,
+            scale,
+            0.0,
+            -bounds.y0 * scale,
+            bounds.x1 * scale,
+        ),
+    };
+    let page_pixel_bounds = Rect::new(bounds.x0, bounds.y0, bounds.x1, bounds.y1)
+        .transform(&transform)
+        .round();
+    ensure!(
+        page_pixel_bounds.x0 <= page_pixel_bounds.x1
+            && page_pixel_bounds.y0 <= page_pixel_bounds.y1
+            && !page_pixel_bounds.is_empty(),
+        "MuPDF returned an empty rotated print page"
+    );
+    Ok((transform, page_pixel_bounds))
 }
 
 /// ページローカルのタイル要求を MuPDF のデバイス座標へ変換する。
@@ -1565,97 +1669,58 @@ fn tile_clip(page_bounds: IRect, spec: TileSpec) -> Result<IRect> {
     Ok(clip)
 }
 
-#[cfg(unix)]
-fn file_identity(_file: &fs::File, metadata: &fs::Metadata) -> Result<(u64, u64)> {
-    Ok((metadata.dev(), metadata.ino()))
-}
-
-#[cfg(windows)]
-fn file_identity(file: &fs::File, _metadata: &fs::Metadata) -> Result<(u64, u64)> {
-    let mut information = BY_HANDLE_FILE_INFORMATION::default();
-    // 安全性: `file` は有効なオープンハンドルを所有し、`information` はこの同期 Windows API
-    // 呼び出しの期間中、書き込み可能なままである。
-    let succeeded = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) };
+fn pixmap_samples_to_rgba(
+    samples: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    component_count: usize,
+) -> Result<Vec<u8>> {
     ensure!(
-        succeeded != 0,
-        "failed to query the Windows PDF file identity: {}",
-        std::io::Error::last_os_error()
+        component_count == 3 || component_count == 4,
+        "expected an RGB or RGBA MuPDF pixmap, got {component_count} components"
+    );
+    let row_bytes = width
+        .checked_mul(component_count)
+        .context("pixmap row byte count overflowed")?;
+    ensure!(
+        stride >= row_bytes,
+        "MuPDF pixmap stride is shorter than one row"
+    );
+    let required_bytes = stride
+        .checked_mul(height)
+        .context("pixmap byte count overflowed")?;
+    ensure!(
+        samples.len() >= required_bytes,
+        "MuPDF pixmap sample buffer is shorter than its dimensions"
     );
 
-    // Windows は永続的な 64 ビットファイルインデックスを 2 つの DWORD に分割する。
-    // 同じサイズのパス置換も検出できるよう、完全な値を保持する。
-    let file_index =
-        (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow);
-    Ok((u64::from(information.dwVolumeSerialNumber), file_index))
-}
-
-fn load_page_bounds(document: &PdfDocument) -> Result<Vec<PageRect>> {
-    let page_count =
-        usize::try_from(document.page_count()?).context("MuPDF returned a negative page count")?;
-    let mut page_bounds = Vec::with_capacity(page_count);
-    for page_index in 0..page_count {
-        let page = document.load_pdf_page(page_number(page_index, page_count)?)?;
-        // MuPDF の Page::bounds は PDF の継承可能な /Rotate (0/90/180/270) を反映する。
-        // したがって印刷候補の追加回転は、この最終表示寸法に対する0/90/270だけでよく、
-        // intrinsic Rotate=180 を追加候補として二重に適用してはならない。
-        let bounds = page.bounds()?;
-        page_bounds.push(PageRect {
-            x0: bounds.x0,
-            y0: bounds.y0,
-            x1: bounds.x1,
-            y1: bounds.y1,
-        });
-    }
-    Ok(page_bounds)
-}
-
-fn determine_highlight_capability(
-    document: &PdfDocument,
-    path: &Path,
-) -> Result<HighlightCapability> {
-    let file_is_read_only = fs::metadata(path)?.permissions().readonly();
-    let annotation_allowed = document.permissions().contains(Permission::ANNOTATE);
-    let has_signed_signature = document_has_signed_signature(document)?;
-    Ok(highlight_capability_from_constraints(
-        file_is_read_only,
-        annotation_allowed,
-        has_signed_signature,
-    ))
-}
-
-fn highlight_capability_from_constraints(
-    file_is_read_only: bool,
-    annotation_allowed: bool,
-    has_signed_signature: bool,
-) -> HighlightCapability {
-    // これらのチェックは、ユーザーが最も直接対処できる制限の順に並べている。
-    // 保存戦略が全ファイル一時コピーを検証してアトミック置換するため、増分非対応のドキュメントも
-    // 編集可能なままである。
-    if file_is_read_only {
-        HighlightCapability::ReadOnlyFile
-    } else if !annotation_allowed {
-        HighlightCapability::AnnotationPermissionDenied
-    } else if has_signed_signature {
-        HighlightCapability::SignedDocument
-    } else {
-        HighlightCapability::Allowed
-    }
-}
-
-fn document_has_signed_signature(document: &PdfDocument) -> Result<bool> {
-    let page_count =
-        usize::try_from(document.page_count()?).context("MuPDF returned a negative page count")?;
-    for page_index in 0..page_count {
-        let page = document.load_pdf_page(page_number(page_index, page_count)?)?;
-        for widget in page.widgets() {
-            if widget.r#type()? == WidgetType::Signature && widget.is_signed()? {
-                return Ok(true);
+    let output_capacity = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .context("RGBA output byte count overflowed")?;
+    let mut rgba = Vec::with_capacity(output_capacity);
+    for row in samples.chunks(stride).take(height) {
+        let row = &row[..row_bytes];
+        if component_count == 4 {
+            rgba.extend_from_slice(row);
+        } else {
+            for &[red, green, blue] in row.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[red, green, blue, 255]);
             }
         }
     }
-    Ok(false)
+    Ok(rgba)
 }
 
+#[cfg(any(debug_assertions, test))]
+fn physical_memory_bytes() -> Option<usize> {
+    memory_stats::memory_stats().map(|stats| stats.physical_mem)
+}
+
+// =================================================================
+// ページテキストとリンクの抽出
+// =================================================================
 fn load_text_snapshot(
     document: &PdfDocument,
     request: TextSnapshotRequest,
@@ -1777,50 +1842,171 @@ fn link_annotation_http_url(annotation: &PdfObject) -> Result<Option<String>> {
         .map(str::to_owned))
 }
 
-fn pixmap_samples_to_rgba(
-    samples: &[u8],
-    width: usize,
-    height: usize,
-    stride: usize,
-    component_count: usize,
-) -> Result<Vec<u8>> {
-    ensure!(
-        component_count == 3 || component_count == 4,
-        "expected an RGB or RGBA MuPDF pixmap, got {component_count} components"
-    );
-    let row_bytes = width
-        .checked_mul(component_count)
-        .context("pixmap row byte count overflowed")?;
-    ensure!(
-        stride >= row_bytes,
-        "MuPDF pixmap stride is shorter than one row"
-    );
-    let required_bytes = stride
-        .checked_mul(height)
-        .context("pixmap byte count overflowed")?;
-    ensure!(
-        samples.len() >= required_bytes,
-        "MuPDF pixmap sample buffer is shorter than its dimensions"
-    );
+// =================================================================
+// ハイライト編集可否の判定
+// =================================================================
+fn determine_highlight_capability(
+    document: &PdfDocument,
+    path: &Path,
+) -> Result<HighlightCapability> {
+    let file_is_read_only = fs::metadata(path)?.permissions().readonly();
+    let annotation_allowed = document.permissions().contains(Permission::ANNOTATE);
+    let has_signed_signature = document_has_signed_signature(document)?;
+    Ok(highlight_capability_from_constraints(
+        file_is_read_only,
+        annotation_allowed,
+        has_signed_signature,
+    ))
+}
 
-    let output_capacity = width
-        .checked_mul(height)
-        .and_then(|pixels| pixels.checked_mul(4))
-        .context("RGBA output byte count overflowed")?;
-    let mut rgba = Vec::with_capacity(output_capacity);
-    for row in samples.chunks(stride).take(height) {
-        let row = &row[..row_bytes];
-        if component_count == 4 {
-            rgba.extend_from_slice(row);
-        } else {
-            for &[red, green, blue] in row.as_chunks::<3>().0 {
-                rgba.extend_from_slice(&[red, green, blue, 255]);
+fn highlight_capability_from_constraints(
+    file_is_read_only: bool,
+    annotation_allowed: bool,
+    has_signed_signature: bool,
+) -> HighlightCapability {
+    // これらのチェックは、ユーザーが最も直接対処できる制限の順に並べている。
+    // 保存戦略が全ファイル一時コピーを検証してアトミック置換するため、増分非対応のドキュメントも
+    // 編集可能なままである。
+    if file_is_read_only {
+        HighlightCapability::ReadOnlyFile
+    } else if !annotation_allowed {
+        HighlightCapability::AnnotationPermissionDenied
+    } else if has_signed_signature {
+        HighlightCapability::SignedDocument
+    } else {
+        HighlightCapability::Allowed
+    }
+}
+
+fn document_has_signed_signature(document: &PdfDocument) -> Result<bool> {
+    let page_count =
+        usize::try_from(document.page_count()?).context("MuPDF returned a negative page count")?;
+    for page_index in 0..page_count {
+        let page = document.load_pdf_page(page_number(page_index, page_count)?)?;
+        for widget in page.widgets() {
+            if widget.r#type()? == WidgetType::Signature && widget.is_signed()? {
+                return Ok(true);
             }
         }
     }
-    Ok(rgba)
+    Ok(false)
 }
 
+// =================================================================
+// 注釈情報と色・四角形の変換
+// =================================================================
+fn annotation_summary(
+    page_index: usize,
+    annotation: &PdfAnnotation,
+    document_allows_edits: bool,
+) -> Result<Option<AnnotationSummary>> {
+    if annotation.r#type()? != PdfAnnotationType::Highlight {
+        return Ok(None);
+    }
+    let xref = annotation.xref()?;
+    ensure!(
+        xref > 0,
+        "MuPDF returned an invalid xref for an existing Highlight"
+    );
+    let flags = annotation.flags()?;
+    let properties_locked =
+        flags.intersects(AnnotationFlags::IS_READ_ONLY | AnnotationFlags::IS_LOCKED);
+    let contents_locked = properties_locked || flags.contains(AnnotationFlags::IS_LOCKED_CONTENTS);
+    Ok(Some(AnnotationSummary {
+        id: AnnotationId { page_index, xref },
+        kind: AnnotationKind::Highlight,
+        contents: annotation_contents(annotation)?.to_owned(),
+        color: annotation_color(annotation)?,
+        can_edit_contents: document_allows_edits && !contents_locked,
+        can_edit_color: document_allows_edits && !properties_locked,
+        can_delete: document_allows_edits && !properties_locked,
+    }))
+}
+
+fn annotation_contents(annotation: &PdfAnnotation) -> Result<&str> {
+    // PDF では Contents を省略できるが、アプリケーションの注釈境界は所有 String を使う。
+    // 欠損と空文字をここで一度だけ正規化し、一覧・編集・保存後検証の解釈を一致させる。
+    Ok(annotation.contents()?.unwrap_or_default())
+}
+
+fn annotation_color(annotation: &PdfAnnotation) -> Result<Option<PdfAnnotationColor>> {
+    Ok(annotation.color()?.map(annotation_color_from_mupdf))
+}
+
+fn expected_annotation_state_from_annotation(
+    id: AnnotationId,
+    annotation: &PdfAnnotation,
+) -> Result<ExpectedAnnotationState> {
+    Ok(ExpectedAnnotationState {
+        id,
+        quads: annotation
+            .quad_points()?
+            .iter()
+            .map(page_quad_from_mupdf)
+            .collect(),
+        contents: annotation_contents(annotation)?.to_owned(),
+        color: annotation_color(annotation)?,
+        opacity: annotation.opacity()?,
+    })
+}
+
+fn annotation_color_from_mupdf(color: AnnotationColor) -> PdfAnnotationColor {
+    match color {
+        AnnotationColor::Gray(gray) => PdfAnnotationColor::Gray(gray),
+        AnnotationColor::Rgb { red, green, blue } => PdfAnnotationColor::Rgb { red, green, blue },
+        AnnotationColor::Cmyk {
+            cyan,
+            magenta,
+            yellow,
+            key,
+        } => PdfAnnotationColor::Cmyk {
+            cyan,
+            magenta,
+            yellow,
+            key,
+        },
+    }
+}
+
+fn annotation_color_to_mupdf(color: PdfAnnotationColor) -> AnnotationColor {
+    match color {
+        PdfAnnotationColor::Gray(gray) => AnnotationColor::Gray(gray),
+        PdfAnnotationColor::Rgb { red, green, blue } => AnnotationColor::Rgb { red, green, blue },
+        PdfAnnotationColor::Cmyk {
+            cyan,
+            magenta,
+            yellow,
+            key,
+        } => AnnotationColor::Cmyk {
+            cyan,
+            magenta,
+            yellow,
+            key,
+        },
+    }
+}
+
+fn page_quad_from_mupdf(quad: &Quad) -> PageQuad {
+    PageQuad {
+        upper_left: PagePoint::new(quad.ul.x, quad.ul.y),
+        upper_right: PagePoint::new(quad.ur.x, quad.ur.y),
+        lower_left: PagePoint::new(quad.ll.x, quad.ll.y),
+        lower_right: PagePoint::new(quad.lr.x, quad.lr.y),
+    }
+}
+
+fn mupdf_quad_from_page(quad: &PageQuad) -> Quad {
+    Quad::new(
+        Point::new(quad.upper_left.x, quad.upper_left.y),
+        Point::new(quad.upper_right.x, quad.upper_right.y),
+        Point::new(quad.lower_left.x, quad.lower_left.y),
+        Point::new(quad.lower_right.x, quad.lower_right.y),
+    )
+}
+
+// =================================================================
+// 保存後の注釈編集結果の検証
+// =================================================================
 fn highlight_count(document: &PdfDocument) -> Result<usize> {
     let page_count =
         usize::try_from(document.page_count()?).context("MuPDF returned a negative page count")?;
@@ -1967,144 +2153,6 @@ fn quad_matches(actual: &Quad, expected: &PageQuad) -> bool {
 fn point_matches(actual: &Point, expected: PagePoint) -> bool {
     (actual.x - expected.x).abs() <= PDF_COORDINATE_TOLERANCE
         && (actual.y - expected.y).abs() <= PDF_COORDINATE_TOLERANCE
-}
-
-fn page_number(page_index: usize, page_count: usize) -> Result<i32> {
-    ensure!(
-        page_index < page_count,
-        "page index {page_index} is outside the document's {page_count} pages"
-    );
-    i32::try_from(page_index).context("page index exceeds MuPDF's supported range")
-}
-
-fn outline_item(outline: Outline, page_count: usize) -> OutlineItem {
-    let page_index = outline
-        .dest
-        .and_then(|destination| usize::try_from(destination.loc.page_number).ok())
-        .filter(|page_index| *page_index < page_count);
-    OutlineItem {
-        title: outline.title,
-        page_index,
-        children: outline
-            .down
-            .into_iter()
-            .map(|child| outline_item(child, page_count))
-            .collect(),
-    }
-}
-
-#[cfg(any(debug_assertions, test))]
-fn physical_memory_bytes() -> Option<usize> {
-    memory_stats::memory_stats().map(|stats| stats.physical_mem)
-}
-
-fn page_quad_from_mupdf(quad: &Quad) -> PageQuad {
-    PageQuad {
-        upper_left: PagePoint::new(quad.ul.x, quad.ul.y),
-        upper_right: PagePoint::new(quad.ur.x, quad.ur.y),
-        lower_left: PagePoint::new(quad.ll.x, quad.ll.y),
-        lower_right: PagePoint::new(quad.lr.x, quad.lr.y),
-    }
-}
-
-fn annotation_contents(annotation: &PdfAnnotation) -> Result<&str> {
-    // PDF では Contents を省略できるが、アプリケーションの注釈境界は所有 String を使う。
-    // 欠損と空文字をここで一度だけ正規化し、一覧・編集・保存後検証の解釈を一致させる。
-    Ok(annotation.contents()?.unwrap_or_default())
-}
-
-fn annotation_color(annotation: &PdfAnnotation) -> Result<Option<PdfAnnotationColor>> {
-    Ok(annotation.color()?.map(annotation_color_from_mupdf))
-}
-
-fn expected_annotation_state_from_annotation(
-    id: AnnotationId,
-    annotation: &PdfAnnotation,
-) -> Result<ExpectedAnnotationState> {
-    Ok(ExpectedAnnotationState {
-        id,
-        quads: annotation
-            .quad_points()?
-            .iter()
-            .map(page_quad_from_mupdf)
-            .collect(),
-        contents: annotation_contents(annotation)?.to_owned(),
-        color: annotation_color(annotation)?,
-        opacity: annotation.opacity()?,
-    })
-}
-
-fn annotation_summary(
-    page_index: usize,
-    annotation: &PdfAnnotation,
-    document_allows_edits: bool,
-) -> Result<Option<AnnotationSummary>> {
-    if annotation.r#type()? != PdfAnnotationType::Highlight {
-        return Ok(None);
-    }
-    let xref = annotation.xref()?;
-    ensure!(
-        xref > 0,
-        "MuPDF returned an invalid xref for an existing Highlight"
-    );
-    let flags = annotation.flags()?;
-    let properties_locked =
-        flags.intersects(AnnotationFlags::IS_READ_ONLY | AnnotationFlags::IS_LOCKED);
-    let contents_locked = properties_locked || flags.contains(AnnotationFlags::IS_LOCKED_CONTENTS);
-    Ok(Some(AnnotationSummary {
-        id: AnnotationId { page_index, xref },
-        kind: AnnotationKind::Highlight,
-        contents: annotation_contents(annotation)?.to_owned(),
-        color: annotation_color(annotation)?,
-        can_edit_contents: document_allows_edits && !contents_locked,
-        can_edit_color: document_allows_edits && !properties_locked,
-        can_delete: document_allows_edits && !properties_locked,
-    }))
-}
-
-fn annotation_color_from_mupdf(color: AnnotationColor) -> PdfAnnotationColor {
-    match color {
-        AnnotationColor::Gray(gray) => PdfAnnotationColor::Gray(gray),
-        AnnotationColor::Rgb { red, green, blue } => PdfAnnotationColor::Rgb { red, green, blue },
-        AnnotationColor::Cmyk {
-            cyan,
-            magenta,
-            yellow,
-            key,
-        } => PdfAnnotationColor::Cmyk {
-            cyan,
-            magenta,
-            yellow,
-            key,
-        },
-    }
-}
-
-fn annotation_color_to_mupdf(color: PdfAnnotationColor) -> AnnotationColor {
-    match color {
-        PdfAnnotationColor::Gray(gray) => AnnotationColor::Gray(gray),
-        PdfAnnotationColor::Rgb { red, green, blue } => AnnotationColor::Rgb { red, green, blue },
-        PdfAnnotationColor::Cmyk {
-            cyan,
-            magenta,
-            yellow,
-            key,
-        } => AnnotationColor::Cmyk {
-            cyan,
-            magenta,
-            yellow,
-            key,
-        },
-    }
-}
-
-fn mupdf_quad_from_page(quad: &PageQuad) -> Quad {
-    Quad::new(
-        Point::new(quad.upper_left.x, quad.upper_left.y),
-        Point::new(quad.upper_right.x, quad.upper_right.y),
-        Point::new(quad.lower_left.x, quad.lower_left.y),
-        Point::new(quad.lower_right.x, quad.lower_right.y),
-    )
 }
 
 #[cfg(test)]
@@ -2254,6 +2302,15 @@ mod tests {
         let rgba = pixmap_samples_to_rgba(&samples, 2, 1, 8, 3).unwrap();
 
         assert_eq!(rgba, [10, 20, 30, 255, 40, 50, 60, 255]);
+    }
+
+    #[test]
+    fn rgba_rows_preserve_alpha_and_skip_stride_padding() {
+        let samples = [10, 20, 30, 40, 99, 99, 50, 60, 70, 80, 99, 99];
+
+        let rgba = pixmap_samples_to_rgba(&samples, 1, 2, 6, 4).unwrap();
+
+        assert_eq!(rgba, [10, 20, 30, 40, 50, 60, 70, 80]);
     }
 
     #[test]

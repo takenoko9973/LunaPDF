@@ -290,6 +290,17 @@ mod tests {
             Some(first_on_page_four)
         );
         assert_eq!(
+            next_search_match(&pages, None, 4, false),
+            Some(second_on_page_four)
+        );
+        assert_eq!(
+            next_search_match(&pages, None, 0, false),
+            Some(SearchCursor {
+                page_index: 8,
+                match_index: 0,
+            })
+        );
+        assert_eq!(
             next_search_match(&pages, Some(first_on_page_four), 4, true),
             Some(second_on_page_four)
         );

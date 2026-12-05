@@ -1,6 +1,6 @@
 # 開発環境の運用手順
 
-Dev ContainerでLinux検証やWindows GNU cross-buildを行うときに使う手順です。どの検査が必要かは[検証マトリクス](tasks/development-environment/verification-matrix.md)で選びます。[2026-10-21の実測報告](tasks/development-environment/261021_lunapdf_test_cache_optimization_report.md)は当時の測定値と経緯を記録したもので、現在の実行手順はこの文書を参照してください。
+Dev ContainerでLinux検証やWindows GNU cross-buildを行うときに使う手順です。どの検査が必要かは[検証マトリクス](verification-matrix.md)で選びます。
 
 ## 対象checkoutとCompose projectの照合
 
@@ -38,7 +38,7 @@ docker compose ls の Name、Status、Config Files から候補を選び、Confi
 
 ## 逐次検証
 
-照合済みのworkspaceがrunningなら、そのprojectへのexecを使い、既存のCargo targetとincremental cacheを再利用します。変更に関連する検査だけを[検証マトリクス](tasks/development-environment/verification-matrix.md)から選びます。
+照合済みのworkspaceがrunningなら、そのprojectへのexecを使い、既存のCargo targetとincremental cacheを再利用します。変更に関連する検査だけを[検証マトリクス](verification-matrix.md)から選びます。
 
     docker compose @composeArgs exec workspace cargo check
     docker compose @composeArgs exec workspace cargo clippy --all-targets
@@ -103,7 +103,7 @@ build後、resolved imageが存在し、必要な実行ファイルが含まれ�
     docker image inspect '<parallelComposeArgs configで確認したworkspace image>'
     docker compose @parallelComposeArgs run --rm --no-deps --pull never workspace sh -c "test -x /usr/bin/sccache"
 
-実際に検証するtestやbuildは、変更に関係する最小範囲を[検証マトリクス](tasks/development-environment/verification-matrix.md)で選びます。既存testを使う場合の対象例は次のとおりです。
+実際に検証するtestやbuildは、変更に関係する最小範囲を[検証マトリクス](verification-matrix.md)で選びます。既存testを使う場合の対象例は次のとおりです。
 
     docker compose @parallelComposeArgs run --rm --no-deps --pull never workspace cargo test --bin lunapdf single_page_view_line_wheel_navigates_pages_and_respects_boundaries
 

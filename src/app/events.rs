@@ -1,36 +1,6 @@
 use super::*;
 
 impl PrototypeApp {
-    pub(super) fn receive_render_failure(&mut self, index: usize, request: TileRequest) {
-        #[cfg(debug_assertions)]
-        let is_visible = self.is_visible_index(index);
-        let document_id = self.documents[index].document_id;
-        let key = TileCacheKey::from_request(document_id, &request);
-        let tab = &mut self.documents[index];
-        let matches_pending = tab.pending_tiles.get(&key).is_some_and(|pending| {
-            pending.page_index == request.page_index
-                && pending.zoom.to_bits() == request.zoom.to_bits()
-                && pending.pixels_per_point.to_bits() == request.pixels_per_point.to_bits()
-                && pending.scale.to_bits() == request.scale.to_bits()
-                && pending.generation == request.generation
-                && pending.expected_revision == request.expected_revision
-                && pending.spec == request.spec
-                && pending.priority == request.priority
-        });
-        if !matches_pending {
-            return;
-        }
-        tab.pending_tiles.remove(&key);
-        #[cfg(debug_assertions)]
-        if is_visible
-            && request.priority == RenderPriority::Visible
-            && tab.visible_tiles.contains(&key)
-        {
-            // いずれかの可視要求が失敗した状態は、同じ表示試行の成功結果で上書きしない。
-            tab.initial_display_render = diagnostics::DisplayRenderState::Failed;
-        }
-    }
-
     pub(super) fn receive_document_events(&mut self, context: &egui::Context) {
         let mut failed_restored_paths = Vec::new();
         let mut saved_as_paths = Vec::new();
@@ -845,6 +815,36 @@ impl PrototypeApp {
                 .any(|document| document.is_saving() || document.is_printing())
         {
             self.prompt_next_close_all_document();
+        }
+    }
+
+    pub(super) fn receive_render_failure(&mut self, index: usize, request: TileRequest) {
+        #[cfg(debug_assertions)]
+        let is_visible = self.is_visible_index(index);
+        let document_id = self.documents[index].document_id;
+        let key = TileCacheKey::from_request(document_id, &request);
+        let tab = &mut self.documents[index];
+        let matches_pending = tab.pending_tiles.get(&key).is_some_and(|pending| {
+            pending.page_index == request.page_index
+                && pending.zoom.to_bits() == request.zoom.to_bits()
+                && pending.pixels_per_point.to_bits() == request.pixels_per_point.to_bits()
+                && pending.scale.to_bits() == request.scale.to_bits()
+                && pending.generation == request.generation
+                && pending.expected_revision == request.expected_revision
+                && pending.spec == request.spec
+                && pending.priority == request.priority
+        });
+        if !matches_pending {
+            return;
+        }
+        tab.pending_tiles.remove(&key);
+        #[cfg(debug_assertions)]
+        if is_visible
+            && request.priority == RenderPriority::Visible
+            && tab.visible_tiles.contains(&key)
+        {
+            // いずれかの可視要求が失敗した状態は、同じ表示試行の成功結果で上書きしない。
+            tab.initial_display_render = diagnostics::DisplayRenderState::Failed;
         }
     }
 }

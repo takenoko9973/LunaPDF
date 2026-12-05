@@ -1,5 +1,8 @@
 use super::*;
 
+// =================================================================
+// 描画条件ごとのタイルキャッシュ
+// =================================================================
 #[derive(Default)]
 pub(super) struct TileCache {
     by_identity: HashMap<TileRenderIdentity, HashMap<TileSpec, CachedTile>>,
@@ -61,8 +64,30 @@ impl TileCache {
     pub(super) fn len(&self) -> usize {
         self.by_identity.values().map(HashMap::len).sum()
     }
+
+    fn provisional_tile_keys(
+        &self,
+        identity: TileRenderIdentity,
+        screen_rect: Rect,
+        clip_rect: Rect,
+    ) -> Vec<TileCacheKey> {
+        let Some(cached) = self.by_identity.get(&identity) else {
+            return Vec::new();
+        };
+        closest_provisional_tile_keys(
+            Some(identity),
+            cached.iter().filter_map(|(spec, cached)| {
+                screen_rect_for_tile(screen_rect, &cached.tile)
+                    .intersects(clip_rect)
+                    .then_some(identity.tile_key(*spec))
+            }),
+        )
+    }
 }
 
+// =================================================================
+// タイル・サムネイル・テキストのキャッシュキー
+// =================================================================
 impl TileCacheKey {
     pub(super) fn from_request(document_id: u64, request: &TileRequest) -> Self {
         Self {
@@ -137,6 +162,9 @@ impl TextSnapshotKey {
     }
 }
 
+// =================================================================
+// 表示中とページ切り替え先のタイル要求
+// =================================================================
 /// 1 ページに必要なラスタータイルを列挙し、表示優先度を割り当てる。
 pub(super) fn tile_requests_for_page(
     tab: &DocumentTab,
@@ -270,6 +298,9 @@ pub(super) fn transition_tile_requests_for_page(
     )
 }
 
+// =================================================================
+// 表示範囲に入るタイルの座標と優先度
+// =================================================================
 /// ラスター処理を可視領域とその周囲ちょうど 1 ビューポートに制限する。
 pub(super) fn prioritized_tile_specs(
     grid: TileGrid,
@@ -389,24 +420,38 @@ pub(super) fn tile_priority(tile_rect: Rect, visible_viewport: Rect) -> RenderPr
     }
 }
 
-/// 最後に可視領域を完成させた同一性から、現在もキャッシュに残るタイルだけを選ぶ。
+// =================================================================
+// タイル結果の有効性と画素データの取り込み
+// =================================================================
+/// 表示中の文書状態に属しているラスターだけを受け入れる。
 ///
-/// 中間倍率の部分的なキャッシュは、より現在倍率に近くても遷移の土台にしない。欠けた
-/// 領域が背景へ抜けるため、最後に成立した表示を優先する。
-pub(super) fn closest_provisional_tile_keys(
-    complete_identity: Option<TileRenderIdentity>,
-    cached_keys: impl Iterator<Item = TileCacheKey>,
-) -> Vec<TileCacheKey> {
-    let Some(complete_identity) = complete_identity else {
-        return Vec::new();
-    };
-    let mut selected = cached_keys
-        .filter(|key| complete_identity == TileRenderIdentity::from_key(*key))
-        .collect::<Vec<_>>();
-    selected.sort_by_key(|key| (key.spec.pixel_y, key.spec.pixel_x));
-    selected
+/// ワーカーは進行中の MuPDF 描画をキャンセルできないため、結果が GPU テクスチャを
+/// 割り当てる前に 4 つの同一性要素をすべて確認する。
+pub(super) fn tile_result_is_current(
+    is_visible: bool,
+    key: TileCacheKey,
+    result_generation: u64,
+    current_generation: u64,
+    current_revision: Option<u64>,
+    wanted_tiles: &HashSet<TileCacheKey>,
+) -> bool {
+    is_visible
+        && result_generation == current_generation
+        && current_revision == Some(key.revision)
+        && wanted_tiles.contains(&key)
 }
 
+/// 検証済み RGBA ピクセルを egui にコピーし、ワーカー転送用の割り当てを解放する。
+pub(super) fn take_rgba_image(pixels_rgba: &mut Vec<u8>, size: [usize; 2]) -> egui::ColorImage {
+    // `Vec::clear` では GPU/サムネイルキャッシュ予算全体まで CPU 上に保持し続ける。
+    // 割り当てを移動して取り出し、egui のコピー後に破棄できるようにする。
+    let transferred_pixels = std::mem::take(pixels_rgba);
+    egui::ColorImage::from_rgba_unmultiplied(size, &transferred_pixels)
+}
+
+// =================================================================
+// キャッシュ済みタイルと暫定タイルの描画
+// =================================================================
 pub(super) fn paint_page_tiles(
     ui: &egui::Ui,
     screen_rect: Rect,
@@ -414,8 +459,12 @@ pub(super) fn paint_page_tiles(
     tab: &mut DocumentTab,
     gpu_lru: &mut WeightedLruCache<TileCacheKey, ()>,
 ) {
-    ui.painter()
-        .rect_filled(screen_rect, 2.0, Color32::from_gray(245));
+    let clip_rect = ui.clip_rect();
+    let page_intersects_clip = screen_rect.intersects(clip_rect);
+    if page_intersects_clip {
+        ui.painter()
+            .rect_filled(screen_rect, 2.0, Color32::from_gray(245));
+    }
     let mut exact_visible_total = 0;
     let mut exact_visible_cached = 0;
     for key in tab
@@ -428,7 +477,7 @@ pub(super) fn paint_page_tiles(
     }
     let exact_visible_already_complete =
         exact_visible_total > 0 && exact_visible_cached == exact_visible_total;
-    let provisional_keys = if exact_visible_already_complete {
+    let provisional_keys = if !page_intersects_clip || exact_visible_already_complete {
         Vec::new()
     } else {
         tab.last_complete_tile_identities
@@ -439,17 +488,9 @@ pub(super) fn paint_page_tiles(
                     .as_ref()
                     .is_some_and(|info| info.revision == identity.revision)
             })
-            .and_then(|identity| {
-                let cached = tab.tiles.by_identity.get(&identity)?;
-                let clip_rect = ui.clip_rect();
-                Some(closest_provisional_tile_keys(
-                    Some(identity),
-                    cached.iter().filter_map(|(spec, cached)| {
-                        screen_rect_for_tile(screen_rect, &cached.tile)
-                            .intersects(clip_rect)
-                            .then_some(identity.tile_key(*spec))
-                    }),
-                ))
+            .map(|identity| {
+                tab.tiles
+                    .provisional_tile_keys(identity, screen_rect, clip_rect)
             })
             .unwrap_or_default()
     };
@@ -474,12 +515,14 @@ pub(super) fn paint_page_tiles(
 
     #[cfg(debug_assertions)]
     let mut exact_visible_painted_count = 0;
-    let mut exact_painted = false;
+    let mut exact_available = false;
     for key in exact_keys {
         let retained = gpu_lru.touch(&key);
         if retained && let Some(cached) = tab.tiles.get(&key) {
-            PageViewport::paint_tile(ui, screen_rect, &cached.texture, &cached.tile);
-            exact_painted = true;
+            if screen_rect_for_tile(screen_rect, &cached.tile).intersects(clip_rect) {
+                PageViewport::paint_tile(ui, screen_rect, &cached.texture, &cached.tile);
+            }
+            exact_available = true;
             #[cfg(debug_assertions)]
             if tab.visible_tiles.contains(&key) {
                 exact_visible_painted_count += 1;
@@ -505,8 +548,7 @@ pub(super) fn paint_page_tiles(
         );
     }
 
-    let painted_any = provisional_painted || exact_painted;
-    if !painted_any {
+    if page_intersects_clip && !provisional_painted && !exact_available {
         ui.painter().text(
             screen_rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -517,35 +559,101 @@ pub(super) fn paint_page_tiles(
     }
 }
 
-/// 検証済み RGBA ピクセルを egui にコピーし、ワーカー転送用の割り当てを解放する。
-pub(super) fn take_rgba_image(pixels_rgba: &mut Vec<u8>, size: [usize; 2]) -> egui::ColorImage {
-    // `Vec::clear` では GPU/サムネイルキャッシュ予算全体まで CPU 上に保持し続ける。
-    // 割り当てを移動して取り出し、egui のコピー後に破棄できるようにする。
-    let transferred_pixels = std::mem::take(pixels_rgba);
-    egui::ColorImage::from_rgba_unmultiplied(size, &transferred_pixels)
-}
-
-/// 表示中の文書状態に属しているラスターだけを受け入れる。
+/// 最後に可視領域を完成させた同一性から、現在もキャッシュに残るタイルだけを選ぶ。
 ///
-/// ワーカーは進行中の MuPDF 描画をキャンセルできないため、結果が GPU テクスチャを
-/// 割り当てる前に 4 つの同一性要素をすべて確認する。
-pub(super) fn tile_result_is_current(
-    is_visible: bool,
-    key: TileCacheKey,
-    result_generation: u64,
-    current_generation: u64,
-    current_revision: Option<u64>,
-    wanted_tiles: &HashSet<TileCacheKey>,
-) -> bool {
-    is_visible
-        && result_generation == current_generation
-        && current_revision == Some(key.revision)
-        && wanted_tiles.contains(&key)
+/// 中間倍率の部分的なキャッシュは、より現在倍率に近くても遷移の土台にしない。欠けた
+/// 領域が背景へ抜けるため、最後に成立した表示を優先する。
+pub(super) fn closest_provisional_tile_keys(
+    complete_identity: Option<TileRenderIdentity>,
+    cached_keys: impl Iterator<Item = TileCacheKey>,
+) -> Vec<TileCacheKey> {
+    let Some(complete_identity) = complete_identity else {
+        return Vec::new();
+    };
+    let mut selected = cached_keys
+        .filter(|key| complete_identity == TileRenderIdentity::from_key(*key))
+        .collect::<Vec<_>>();
+    selected.sort_by_key(|key| (key.spec.pixel_y, key.spec.pixel_x));
+    selected
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cache_tile(cache: &mut TileCache, pixel_x: u32) -> TileCacheKey {
+        let tile = RenderedTile {
+            page_index: 0,
+            zoom: 1.0,
+            pixels_per_point: 1.0,
+            #[cfg(debug_assertions)]
+            scale: 1.0,
+            generation: 0,
+            revision: 0,
+            spec: TileSpec {
+                pixel_x,
+                pixel_y: 0,
+                pixel_width: 512,
+                pixel_height: 512,
+            },
+            page_pixel_width: 1024,
+            page_pixel_height: 512,
+            pixels_rgba: Vec::new(),
+            bounds: crate::domain::document::PageRect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 1024.0,
+                y1: 512.0,
+            },
+            #[cfg(debug_assertions)]
+            render_time: Duration::ZERO,
+            #[cfg(debug_assertions)]
+            physical_memory_bytes: None,
+        };
+        let key = TileCacheKey::from_tile(1, &tile);
+        let texture = egui::Context::default().load_texture(
+            "test tile",
+            egui::ColorImage::filled([1, 1], Color32::WHITE),
+            egui::TextureOptions::default(),
+        );
+        cache.insert(
+            key,
+            CachedTile {
+                tile,
+                texture,
+                #[cfg(debug_assertions)]
+                was_prefetched: false,
+            },
+        );
+        key
+    }
+
+    #[test]
+    fn removing_the_last_tile_reclaims_its_identity() {
+        let mut cache = TileCache::default();
+        let first = cache_tile(&mut cache, 0);
+        let last = cache_tile(&mut cache, 512);
+        let identity = TileRenderIdentity::from_key(first);
+
+        cache.remove(&first);
+        assert!(!cache.contains_key(&first));
+        assert!(cache.contains_key(&last));
+
+        cache.remove(&last);
+        assert!(!cache.by_identity.contains_key(&identity));
+    }
+
+    #[test]
+    fn provisional_tiles_exclude_tiles_outside_the_clip_rect() {
+        let mut cache = TileCache::default();
+        let visible = cache_tile(&mut cache, 0);
+        cache_tile(&mut cache, 512);
+        let identity = TileRenderIdentity::from_key(visible);
+        let page = Rect::from_min_size(Pos2::new(20.0, 30.0), Vec2::new(512.0, 256.0));
+        let clip = Rect::from_min_size(Pos2::new(200.0, 100.0), Vec2::new(50.0, 50.0));
+
+        assert_eq!(cache.provisional_tile_keys(identity, page, clip), [visible]);
+    }
 
     #[test]
     fn rgba_upload_releases_the_worker_transfer_allocation() {

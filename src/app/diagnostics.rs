@@ -95,6 +95,9 @@ const DOCUMENT_VISIBLE_COLUMN: usize = 39;
 const DOCUMENT_TILES_COLUMN: usize = 40;
 const DOCUMENT_FOREGROUND_QUEUE_COLUMN: usize = 54;
 
+// =================================================================
+// メモリとキャッシュの計測値
+// =================================================================
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct LruSnapshot {
     pub(super) count: usize,
@@ -201,6 +204,9 @@ impl DiagnosticsSnapshot {
     }
 }
 
+// =================================================================
+// 診断フェーズと計測開始の条件
+// =================================================================
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DiagnosticsPhase {
     Startup,
@@ -265,6 +271,9 @@ pub(super) fn display_is_unavailable(documents: &[DisplayReadiness], allow_empty
             .all(|document| unavailable(document) || stable(document))
 }
 
+// =================================================================
+// 計測間隔と詳細記録の状態
+// =================================================================
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct SamplingTick {
     pub(super) phase: DiagnosticsPhase,
@@ -281,6 +290,9 @@ pub(super) struct SamplingState {
 }
 
 impl SamplingState {
+    // =================================================================
+    // 測定状態の初期化と表示フェーズの遷移
+    // =================================================================
     pub(super) fn new(started_at: Instant) -> Self {
         Self {
             started_at,
@@ -339,6 +351,9 @@ impl SamplingState {
         self.next_sample_at = Some(now);
     }
 
+    // =================================================================
+    // サンプルの間隔と詳細記録の判定
+    // =================================================================
     pub(super) fn sample_due(&self, now: Instant) -> bool {
         self.next_sample_at.is_some_and(|next| now >= next)
     }
@@ -382,6 +397,9 @@ impl SamplingState {
     }
 }
 
+// =================================================================
+// 診断セッションとログ出力
+// =================================================================
 pub(super) struct Diagnostics {
     file: Option<File>,
     state: SamplingState,
@@ -389,6 +407,9 @@ pub(super) struct Diagnostics {
 }
 
 impl Diagnostics {
+    // =================================================================
+    // 診断ログの開始
+    // =================================================================
     pub(super) fn start(session_store: &SessionStore) -> Self {
         let started_at = Instant::now();
         let state = SamplingState::new(started_at);
@@ -415,6 +436,9 @@ impl Diagnostics {
         }
     }
 
+    // =================================================================
+    // 復元・表示フェーズの記録
+    // =================================================================
     pub(super) fn begin_restore(&mut self, now: Instant) {
         if self.state.begin_restore(now) {
             self.write_event(now, "restore", "restore_start");
@@ -444,6 +468,13 @@ impl Diagnostics {
         self.write_event(now, "warmup", "warmup_start");
     }
 
+    pub(super) fn phase(&self) -> DiagnosticsPhase {
+        self.state.phase()
+    }
+
+    // =================================================================
+    // 計測値のサンプリング
+    // =================================================================
     pub(super) fn sample_due(&self, now: Instant) -> bool {
         self.state.sample_due(now)
     }
@@ -484,14 +515,9 @@ impl Diagnostics {
         }
     }
 
-    pub(super) fn phase(&self) -> DiagnosticsPhase {
-        self.state.phase()
-    }
-
-    pub(super) fn take_error(&mut self) -> Option<String> {
-        self.pending_error.take()
-    }
-
+    // =================================================================
+    // ログの書き込みとエラー通知
+    // =================================================================
     fn write_event(&mut self, now: Instant, phase: &str, event: &str) {
         self.write_line(render_event_line(phase, event, self.state.elapsed_s(now)));
     }
@@ -508,8 +534,15 @@ impl Diagnostics {
             ));
         }
     }
+
+    pub(super) fn take_error(&mut self) -> Option<String> {
+        self.pending_error.take()
+    }
 }
 
+// =================================================================
+// 診断ログの出力先
+// =================================================================
 fn open_diagnostics_file(session_store: &SessionStore) -> std::io::Result<File> {
     let directory = session_store.sibling_path(DIAGNOSTICS_DIRECTORY_NAME);
     std::fs::create_dir_all(&directory)?;
@@ -525,6 +558,9 @@ fn open_diagnostics_file(session_store: &SessionStore) -> std::io::Result<File> 
     OpenOptions::new().create_new(true).write(true).open(path)
 }
 
+// =================================================================
+// TSV のヘッダーとイベント・計測値の行
+// =================================================================
 pub(super) fn header_line() -> String {
     HEADER_COLUMNS.join("\t")
 }
@@ -646,6 +682,19 @@ fn render_line(
     fields.join("\t")
 }
 
+fn phase_name(phase: DiagnosticsPhase) -> &'static str {
+    match phase {
+        DiagnosticsPhase::Startup => "startup",
+        DiagnosticsPhase::Restore => "restore",
+        DiagnosticsPhase::DisplayPending => "display_pending",
+        DiagnosticsPhase::Warmup => "warmup",
+        DiagnosticsPhase::Sampling => "sampling",
+    }
+}
+
+// =================================================================
+// コンテナとワーカーの計測フィールド
+// =================================================================
 fn set_container_fields(fields: &mut [String], counts: &ContainerCounts, document: bool) {
     let offset = if document {
         DOCUMENT_TILES_COLUMN
@@ -687,16 +736,6 @@ fn set_worker_fields(fields: &mut [String], worker: WorkerQueueSnapshot, documen
 fn set_display<T: std::fmt::Display>(fields: &mut [String], index: usize, value: Option<T>) {
     if let Some(value) = value {
         fields[index] = value.to_string();
-    }
-}
-
-fn phase_name(phase: DiagnosticsPhase) -> &'static str {
-    match phase {
-        DiagnosticsPhase::Startup => "startup",
-        DiagnosticsPhase::Restore => "restore",
-        DiagnosticsPhase::DisplayPending => "display_pending",
-        DiagnosticsPhase::Warmup => "warmup",
-        DiagnosticsPhase::Sampling => "sampling",
     }
 }
 

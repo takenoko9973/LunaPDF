@@ -131,17 +131,28 @@ pub(crate) struct SelectionSnapshot {
     pub(crate) extraction_time: Duration,
 }
 
-/// ページ上の点が現在の選択表示ジオメトリ内にあるかを報告する。
-pub(crate) fn selection_contains_point(
-    selection: &SelectionSnapshot,
-    page_index: usize,
-    point: PagePoint,
-) -> bool {
-    selection.page_index == page_index
-        && selection
-            .display_quads
-            .iter()
-            .any(|quad| quad.contains(point))
+// =================================================================
+// 文字選択範囲とテキストの取得
+// =================================================================
+/// ドラッグプレビュー中に割り当てを行わず、正規の包含字形範囲を借用する。
+pub(crate) fn selected_glyphs(
+    glyphs: &[GlyphSnapshot],
+    start: PagePoint,
+    end: PagePoint,
+) -> Option<&[GlyphSnapshot]> {
+    let range = selected_glyph_range(glyphs, start, end)?;
+    Some(&glyphs[range])
+}
+
+/// すでにページ内座標となっている2点で選択される論理字形範囲を返す。
+pub(crate) fn selected_glyph_range(
+    glyphs: &[GlyphSnapshot],
+    start: PagePoint,
+    end: PagePoint,
+) -> Option<RangeInclusive<usize>> {
+    let start_index = nearest_glyph_index(glyphs, start)?;
+    let end_index = nearest_glyph_index(glyphs, end)?;
+    Some(start_index.min(end_index)..=start_index.max(end_index))
 }
 
 /// 表示用Quadとは独立して論理的なコピー文字列を作成する。
@@ -164,6 +175,77 @@ pub(crate) fn selection_text(selected_glyphs: &[GlyphSnapshot]) -> String {
         text.push(glyph.character);
     }
     text
+}
+
+// =================================================================
+// ポインター位置と文字の対応
+// =================================================================
+/// ポインターをRust所有のテキストスナップショット内の安定した文字中心へ対応付ける。
+pub(crate) fn snap_to_glyph(glyphs: &[GlyphSnapshot], point: PagePoint) -> Option<PagePoint> {
+    let glyph = glyphs.get(nearest_glyph_index(glyphs, point)?)?;
+    Some(glyph_center(glyph))
+}
+
+/// 呼び出し元が指定したページ空間のヒット許容範囲内にある場合だけ、ポインターを対応付ける。
+pub(crate) fn snap_to_glyph_with_max_distance(
+    glyphs: &[GlyphSnapshot],
+    point: PagePoint,
+    maximum_distance: f32,
+) -> Option<PagePoint> {
+    if !maximum_distance.is_finite() || maximum_distance < 0.0 {
+        return None;
+    }
+    let (index, squared_distance) = nearest_glyph(glyphs, point)?;
+    if squared_distance > maximum_distance * maximum_distance {
+        return None;
+    }
+    glyphs.get(index).map(glyph_center)
+}
+
+fn glyph_center(glyph: &GlyphSnapshot) -> PagePoint {
+    let (x0, y0, x1, y1) = glyph.quad.bounds();
+    PagePoint::new((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+}
+
+fn nearest_glyph_index(glyphs: &[GlyphSnapshot], point: PagePoint) -> Option<usize> {
+    nearest_glyph(glyphs, point).map(|(index, _)| index)
+}
+
+fn nearest_glyph(glyphs: &[GlyphSnapshot], point: PagePoint) -> Option<(usize, f32)> {
+    glyphs
+        .iter()
+        .enumerate()
+        .min_by(|(_, left), (_, right)| {
+            let left_distance = squared_distance_to_quad_bounds(left.quad, point);
+            let right_distance = squared_distance_to_quad_bounds(right.quad, point);
+            left_distance.total_cmp(&right_distance)
+        })
+        .map(|(index, glyph)| (index, squared_distance_to_quad_bounds(glyph.quad, point)))
+}
+
+fn squared_distance_to_quad_bounds(quad: PageQuad, point: PagePoint) -> f32 {
+    let (x0, y0, x1, y1) = quad.bounds();
+    let closest_x = point.x.clamp(x0, x1);
+    let closest_y = point.y.clamp(y0, y1);
+    let delta_x = point.x - closest_x;
+    let delta_y = point.y - closest_y;
+    delta_x * delta_x + delta_y * delta_y
+}
+
+// =================================================================
+// 選択範囲の表示領域とヒット判定
+// =================================================================
+/// ページ上の点が現在の選択表示ジオメトリ内にあるかを報告する。
+pub(crate) fn selection_contains_point(
+    selection: &SelectionSnapshot,
+    page_index: usize,
+    point: PagePoint,
+) -> bool {
+    selection.page_index == page_index
+        && selection
+            .display_quads
+            .iter()
+            .any(|quad| quad.contains(point))
 }
 
 /// 連続したグリフの帯を、表示と保存で同じ順序・形状で生成する。
@@ -363,79 +445,6 @@ fn edge_distance_squared(
 fn point_distance_squared(first: PagePoint, second: PagePoint) -> f32 {
     let delta_x = first.x - second.x;
     let delta_y = first.y - second.y;
-    delta_x * delta_x + delta_y * delta_y
-}
-
-/// ドラッグプレビュー中に割り当てを行わず、正規の包含字形範囲を借用する。
-pub(crate) fn selected_glyphs(
-    glyphs: &[GlyphSnapshot],
-    start: PagePoint,
-    end: PagePoint,
-) -> Option<&[GlyphSnapshot]> {
-    let range = selected_glyph_range(glyphs, start, end)?;
-    Some(&glyphs[range])
-}
-
-/// ポインターをRust所有のテキストスナップショット内の安定した文字中心へ対応付ける。
-pub(crate) fn snap_to_glyph(glyphs: &[GlyphSnapshot], point: PagePoint) -> Option<PagePoint> {
-    let glyph = glyphs.get(nearest_glyph_index(glyphs, point)?)?;
-    Some(glyph_center(glyph))
-}
-
-/// 呼び出し元が指定したページ空間のヒット許容範囲内にある場合だけ、ポインターを対応付ける。
-pub(crate) fn snap_to_glyph_with_max_distance(
-    glyphs: &[GlyphSnapshot],
-    point: PagePoint,
-    maximum_distance: f32,
-) -> Option<PagePoint> {
-    if !maximum_distance.is_finite() || maximum_distance < 0.0 {
-        return None;
-    }
-    let (index, squared_distance) = nearest_glyph(glyphs, point)?;
-    if squared_distance > maximum_distance * maximum_distance {
-        return None;
-    }
-    glyphs.get(index).map(glyph_center)
-}
-
-fn glyph_center(glyph: &GlyphSnapshot) -> PagePoint {
-    let (x0, y0, x1, y1) = glyph.quad.bounds();
-    PagePoint::new((x0 + x1) / 2.0, (y0 + y1) / 2.0)
-}
-
-/// すでにページ内座標となっている2点で選択される論理字形範囲を返す。
-pub(crate) fn selected_glyph_range(
-    glyphs: &[GlyphSnapshot],
-    start: PagePoint,
-    end: PagePoint,
-) -> Option<RangeInclusive<usize>> {
-    let start_index = nearest_glyph_index(glyphs, start)?;
-    let end_index = nearest_glyph_index(glyphs, end)?;
-    Some(start_index.min(end_index)..=start_index.max(end_index))
-}
-
-fn nearest_glyph_index(glyphs: &[GlyphSnapshot], point: PagePoint) -> Option<usize> {
-    nearest_glyph(glyphs, point).map(|(index, _)| index)
-}
-
-fn nearest_glyph(glyphs: &[GlyphSnapshot], point: PagePoint) -> Option<(usize, f32)> {
-    glyphs
-        .iter()
-        .enumerate()
-        .min_by(|(_, left), (_, right)| {
-            let left_distance = squared_distance_to_quad_bounds(left.quad, point);
-            let right_distance = squared_distance_to_quad_bounds(right.quad, point);
-            left_distance.total_cmp(&right_distance)
-        })
-        .map(|(index, glyph)| (index, squared_distance_to_quad_bounds(glyph.quad, point)))
-}
-
-fn squared_distance_to_quad_bounds(quad: PageQuad, point: PagePoint) -> f32 {
-    let (x0, y0, x1, y1) = quad.bounds();
-    let closest_x = point.x.clamp(x0, x1);
-    let closest_y = point.y.clamp(y0, y1);
-    let delta_x = point.x - closest_x;
-    let delta_y = point.y - closest_y;
     delta_x * delta_x + delta_y * delta_y
 }
 

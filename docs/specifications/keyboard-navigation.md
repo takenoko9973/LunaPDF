@@ -1,6 +1,6 @@
 # PDF キーボードナビゲーション仕様
 
-この文書は矢印キー操作の正式仕様である。**矢印キー操作は実装確認**であり、下記の合成イベントによるヘッドレステストを実行している。GUI／OS の実機入力は未検証である。
+この文書は矢印キー操作の正式仕様である。矢印キー操作の実装経路と、合成イベントで検証する既存テストを示す。GUI／OS の実機入力は未検証である。
 
 ## 操作軸とキー割り当て
 
@@ -50,61 +50,12 @@ ScrollAreaが確定した実際の可視サイズから上限を計算し、保�
 
 現行実装の確認箇所：[src/app.rs](../../src/app.rs) の handle_arrow_navigation、central_panel、continuous_view、single_page_view、set_page_index、jump_to_single_page_edge、[src/app/navigation.rs](../../src/app/navigation.rs) の NavigationArrow、ArrowNavigationState、scroll_area_state_id、adjacent_page_index。
 
-## 4方向の軸判定と長押し制御の検証記録（2026-10-24）
+## 関連テスト
 
-対象はmain HEAD `e5d51577258c6ae21336f684fac8af6ed7806b25` を基点とする作業ツリー。rootが対象checkoutと実際の `/workspace` bind mountの一致を確認したDev Containerで実行した。各Cargoコマンドは `docker exec -w /workspace 7bba2cfbb19b` に続けて実行した。テスト件数にはフィルター間の重複を含む。
+[src/app/tests.rs](../../src/app/tests.rs) の `arrow_navigation` で始まるテストは、合成入力をウィジェット経路に渡して操作を確認する。実行対象は `cargo test --locked --bin lunapdf arrow_navigation` で選べる。
 
-| コマンド | 結果 |
+| 観点 | テスト宣言の例 |
 | --- | --- |
-| `cargo test --locked --bin lunapdf arrow_navigation`（実装前） | 追加した3件が失敗、既存12件が成功。横overflow、小ページの選択維持、軸ごとのfit判定の未対応を確認 |
-| `cargo test --locked --bin lunapdf arrow_navigation`（実装後） | 14件成功。両表示モード・4方向のページ内移動、端停止、押し直し、移動先の端と直交軸維持、fit時のrepeat、ページサイズ混在、文書境界、小ページ複数可視での選択・idle安定、wheel／pan／既存jumpへの復帰、入力保護、分割ペイン、所有権・同frame競合を確認 |
-| `cargo test --locked --bin lunapdf single_page` | 7件成功。単ページホイール、境界、ズーム、セッションアンカー |
-| `cargo test --locked --bin lunapdf search_` | 15件成功。検索Enter／Shift+Enter、IME、検索完了状態など |
-| `cargo test --locked --bin lunapdf page_input` | 4件成功 |
-| `cargo test --locked --bin lunapdf display_mode_roundtrip` | 1件成功 |
-| `cargo test --locked --bin lunapdf autoscroll` | 7件成功 |
-| `cargo test --locked --bin lunapdf pan` | 15件成功 |
-| `cargo check --locked` | 型・コンパイル検査成功 |
-| `cargo fmt --all -- --check` | 整形検査成功 |
-| `git diff --check` | 成功。whitespace errorなし。変更対象外の `.gitattributes` に関するCRLF正規化警告あり |
-
-変更した仕様3文書の相対リンク54件について、参照先パスの存在を静的に確認した。
-
-GUI、実OSのキーリピート／IME、Windows実機、配布物ビルドは未検証である。合成入力テストの成功を実機確認済みとは扱わない。以下の2026-10-22の記録は当時の旧仕様に対する結果であり、今回の受入の根拠とは分けて扱う。
-
-## 前回実装時の検証記録（2026-10-22）
-
-以下は今回の repeat 対応前に実施した検証であり、今回の変更を検証した結果ではない。
-
-対象 checkout と `/workspace` の実 bind mount の一致を確認した Dev Container で、以下を実行して合格した。コマンドは `docker exec -w /workspace 7bba2cfbb19b` に続けて実行したものである。テスト件数にはフィルター間の重複を含む。
-
-| コマンド | 結果 |
-| --- | --- |
-| `cargo test --locked --bin lunapdf arrow_navigation` | 12件成功。左右は新しい押下のみ、上下は所有したリピートをスクロールに使う旧挙動、端到達後の再押下、復元アンカー、平滑化スクロール残留、入力保護、左右／上下分割のクリックによるフォーカス、非表示時のフォーカス喪失、同フレーム競合を合成入力で検証 |
-| `cargo test --locked --bin lunapdf single_page` | 既存7件成功。ホイール、境界、ズーム、セッションアンカー |
-| `cargo test --locked --bin lunapdf search_` | 既存15件成功。検索 Enter／Shift+Enter、IME、検索完了状態など |
-| `cargo test --locked --bin lunapdf page_input` | 既存4件成功 |
-| `cargo test --locked --bin lunapdf display_mode_roundtrip` | 既存1件成功 |
-| `cargo test --locked --bin lunapdf annotation_editor` | 既存14件成功 |
-| `cargo test --locked --bin lunapdf autoscroll` | 既存7件成功 |
-| `cargo test --locked --bin lunapdf pan` | 15件成功（今回追加した2件を含む） |
-| `cargo check --locked` | 型・コンパイル検査成功 |
-| `cargo fmt --all -- --check` | 整形検査成功 |
-| `cargo clippy --locked --bin lunapdf --tests -- -D warnings` | 警告なしで成功 |
-
-ホスト側の `git diff --check` も成功した。最初の左右キー回帰テストは実装前に失敗し、実装後に成功した。GUI、実際の OS キーリピート／IME、Windows 実機、配布物のビルドは今回の検証対象外であり、GUI未検証・実機未検証である。合成入力テストの成功を実機確認済みとは扱わない。
-
-## 矢印キーリピート対応の検証記録（2026-10-22）
-
-対象は main HEAD `0ff28ac2000390ad924445255128979150652aa5` を基点とする今回の作業ツリー。root が `/workspace` の bind mount と対象 checkout の一致を確認した Dev Container で、以下を実行した。各 Cargo コマンドは `docker exec -w /workspace 7bba2cfbb19b` に続けて実行した。
-
-| コマンド | 結果 |
-| --- | --- |
-| `cargo test --locked --bin lunapdf arrow_navigation`（実装前） | 12件中7件成功・5件失敗。左右repeat、単ページfitの上下repeat、単ページ端からのrepeat遷移、平滑化スクロール後のrepeat遷移が未対応であることを確認 |
-| `cargo test --locked --bin lunapdf arrow_navigation`（実装後） | 12件成功。左右両方向、連続表示の上下スクロール、単ページ端到達後のrepeat遷移、ページ全体が縦に収まる場合の上下1ページ移動、境界、repeat所有者変更、入力保護、分割ペイン、同フレーム重複を合成入力で確認 |
-| `cargo test --locked --bin lunapdf single_page` | 7件成功。単ページホイール、境界、ズーム、セッション位置 |
-| `cargo check --locked` | 型・コンパイル検査成功 |
-| `cargo fmt --all -- --check` | 整形検査成功 |
-| `git diff --check` | 成功。whitespace error なし。Git は変更していない `.gitattributes` の CRLF 正規化警告を出力 |
-
-GUI、実 OS のキーリピート／IME、Windows 実機、配布物のビルドは未検証である。合成入力テストの成功を実機確認済みとは扱わない。
+| 4方向の端停止と押し直し、fit 時のリピート、ページ位置の維持 | `arrow_navigation_overflow_hold_stops_and_repress_crosses_once_in_all_directions`、`arrow_navigation_fitted_axes_repeat_and_small_continuous_selection_survives_idle`、`arrow_navigation_axes_fit_independently_of_zoom` |
+| テキスト入力、IME、モーダル、分割ペイン、リピートの所有権 | `arrow_navigation_preserves_focused_inputs_ime_popups_and_modals`、`arrow_navigation_targets_focused_split_pane_and_resets_held_owner`、`arrow_navigation_repeats_do_not_follow_mode_or_window_focus_changes` |
+| ホイール・パン・保存位置の復元との競合 | `arrow_navigation_prioritizes_wheel_pan_and_restores_offsets_once`、`arrow_navigation_processes_one_press_once_per_frame` |

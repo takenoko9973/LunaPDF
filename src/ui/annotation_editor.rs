@@ -108,6 +108,9 @@ pub(crate) struct AnnotationEditorState {
 }
 
 impl AnnotationEditorState {
+    // =================================================================
+    // 編集バッファの初期化
+    // =================================================================
     /// 選択テキストを注釈内容として露出させずに編集バッファを作成する。
     #[cfg(test)]
     pub(crate) fn from_snapshot(
@@ -145,6 +148,9 @@ impl AnnotationEditorState {
         }
     }
 
+    // =================================================================
+    // 変更検出と保存要求
+    // =================================================================
     pub(crate) fn is_dirty(&self) -> bool {
         self.buffer != self.original || self.custom_color_draft.is_some()
     }
@@ -197,6 +203,9 @@ pub(crate) enum AnnotationEditorAction {
     Delete,
 }
 
+// =================================================================
+// 注釈候補・ツールチップ・コンテキストメニュー
+// =================================================================
 /// バックエンドのスナップショットを安定した UI 所有の候補行へ変換する。
 pub(crate) fn annotation_menu_candidates(
     annotations: &[&AnnotationSnapshot],
@@ -334,6 +343,29 @@ pub(crate) fn show_annotation_candidate_button(
     .inner
 }
 
+fn annotation_candidate_label(annotation: &AnnotationSnapshot) -> String {
+    let first_line = annotation
+        .contents
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let mut comment = first_line
+        .chars()
+        .take(ANNOTATION_LABEL_COMMENT_CHARS)
+        .collect::<String>();
+    if first_line.chars().count() > ANNOTATION_LABEL_COMMENT_CHARS {
+        comment.push('…');
+    }
+    if comment.is_empty() {
+        comment = "コメントなし".to_owned();
+    }
+    format!("{comment}・ID {}", annotation.id.xref)
+}
+
+// =================================================================
+// 注釈エディターの配置と入力欄
+// =================================================================
 /// パネルのレイアウトに参加せず、右端のオーバーレイ矩形を計算する。
 pub(crate) fn annotation_overlay_rect(bounds: Rect) -> Rect {
     let available_width = (bounds.width() - OVERLAY_MARGIN * 2.0).max(1.0);
@@ -503,6 +535,9 @@ pub(crate) fn annotation_comment_id(document_id: u64, annotation_id: AnnotationI
     ))
 }
 
+// =================================================================
+// カラーパレットとカスタム色の編集
+// =================================================================
 fn color_menu(
     ui: &mut egui::Ui,
     state: &mut AnnotationEditorState,
@@ -731,18 +766,6 @@ fn paint_color_check(ui: &egui::Ui, center: Pos2) {
     }
 }
 
-pub(crate) fn paint_color_swatch(ui: &egui::Ui, rect: Rect, color: Option<PdfAnnotationColor>) {
-    let border = Stroke::new(1.0, ui.visuals().widgets.noninteractive.fg_stroke.color);
-    let fill = color_preview(color).unwrap_or(ui.visuals().extreme_bg_color);
-    ui.painter()
-        .rect(rect, 2.0, fill, border, StrokeKind::Inside);
-    if color.is_none() {
-        // 斜線により、読み取れない色と有効なグレー値を区別する。
-        ui.painter()
-            .line_segment([rect.left_bottom(), rect.right_top()], border);
-    }
-}
-
 fn select_color(
     state: &mut AnnotationEditorState,
     recent_annotation_colors: &mut Vec<[u8; 3]>,
@@ -766,24 +789,19 @@ fn cancel_custom_color(state: &mut AnnotationEditorState) {
     state.custom_color_draft = None;
 }
 
-fn annotation_candidate_label(annotation: &AnnotationSnapshot) -> String {
-    let first_line = annotation
-        .contents
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .trim();
-    let mut comment = first_line
-        .chars()
-        .take(ANNOTATION_LABEL_COMMENT_CHARS)
-        .collect::<String>();
-    if first_line.chars().count() > ANNOTATION_LABEL_COMMENT_CHARS {
-        comment.push('…');
+// =================================================================
+// 色見本の描画と色変換
+// =================================================================
+pub(crate) fn paint_color_swatch(ui: &egui::Ui, rect: Rect, color: Option<PdfAnnotationColor>) {
+    let border = Stroke::new(1.0, ui.visuals().widgets.noninteractive.fg_stroke.color);
+    let fill = color_preview(color).unwrap_or(ui.visuals().extreme_bg_color);
+    ui.painter()
+        .rect(rect, 2.0, fill, border, StrokeKind::Inside);
+    if color.is_none() {
+        // 斜線により、読み取れない色と有効なグレー値を区別する。
+        ui.painter()
+            .line_segment([rect.left_bottom(), rect.right_top()], border);
     }
-    if comment.is_empty() {
-        comment = "コメントなし".to_owned();
-    }
-    format!("{comment}・ID {}", annotation.id.xref)
 }
 
 /// 注釈の色を描画するが、説明テキストにはその色を使わない。

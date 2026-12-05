@@ -2,6 +2,9 @@ use super::*;
 use crate::domain::settings::{DefaultDisplayMode, DefaultZoomMode};
 use eframe::egui::LayerId;
 
+// =================================================================
+// 矢印キーによる移動とページ境界の判定
+// =================================================================
 #[derive(Clone, Copy)]
 pub(super) struct NavigationArrow {
     pub(super) direction: isize,
@@ -105,6 +108,9 @@ impl ArrowNavigationState {
     }
 }
 
+// =================================================================
+// 表示モードとページ表示状態
+// =================================================================
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DisplayMode {
     Continuous,
@@ -154,6 +160,202 @@ pub(super) struct ViewState {
     pub(super) generation: u64,
 }
 
+impl ViewState {
+    // =================================================================
+    // 表示状態の初期化とセッション復元
+    // =================================================================
+    #[cfg(test)]
+    pub(super) fn new() -> Self {
+        Self::with_defaults(DisplayMode::Continuous, ZoomMode::FitWidth)
+    }
+
+    pub(super) fn with_defaults(display_mode: DisplayMode, zoom_mode: ZoomMode) -> Self {
+        Self {
+            display_mode,
+            zoom_mode,
+            zoom: 1.0,
+            current_page: 0,
+            scroll_to_page: (display_mode == DisplayMode::Continuous).then_some(0),
+            center_anchor: None,
+            restore_anchor: None,
+            single_center_anchor: None,
+            restore_single_anchor: None,
+            continuous_arrow_position: None,
+            single_wheel: SinglePageWheelState::default(),
+            autoscroll: None,
+            pan_requested_offset: None,
+            render_pixels_per_point_bits: None,
+            generation: 1,
+        }
+    }
+
+    pub(super) fn from_session(saved: SessionView) -> Self {
+        let display_mode = match saved.display {
+            SessionDisplayMode::Continuous => DisplayMode::Continuous,
+            SessionDisplayMode::SinglePage => DisplayMode::SinglePage,
+        };
+        let zoom_mode = match saved.zoom_mode {
+            SessionZoomMode::Fixed => ZoomMode::Fixed,
+            SessionZoomMode::FitWidth => ZoomMode::FitWidth,
+            SessionZoomMode::FitPage => ZoomMode::FitPage,
+        };
+        let page_anchor = PageAnchor {
+            page_index: saved.page_index,
+            page_x_fraction: saved.page_x,
+            page_y_fraction: saved.page_y,
+        };
+        let single_anchor = Vec2::new(saved.page_x, saved.page_y);
+
+        Self {
+            display_mode,
+            zoom_mode,
+            zoom: saved.zoom,
+            current_page: saved.page_index,
+            scroll_to_page: None,
+            center_anchor: (display_mode == DisplayMode::Continuous).then_some(page_anchor),
+            restore_anchor: (display_mode == DisplayMode::Continuous).then_some(page_anchor),
+            single_center_anchor: (display_mode == DisplayMode::SinglePage)
+                .then_some(single_anchor),
+            restore_single_anchor: (display_mode == DisplayMode::SinglePage)
+                .then_some(single_anchor),
+            continuous_arrow_position: None,
+            single_wheel: SinglePageWheelState::default(),
+            autoscroll: None,
+            pan_requested_offset: None,
+            render_pixels_per_point_bits: None,
+            generation: 1,
+        }
+    }
+
+    pub(super) fn to_session(&self) -> SessionView {
+        let (page_index, page_x, page_y) = match self.display_mode {
+            DisplayMode::Continuous => {
+                // キューされたページ移動はまだスクロール領域の中心を更新していないため、
+                // 前フレームのアンカーより優先する必要がある。
+                let anchor = self
+                    .scroll_to_page
+                    .map(|page_index| PageAnchor {
+                        page_index,
+                        page_x_fraction: 0.5,
+                        page_y_fraction: 0.5,
+                    })
+                    .or(self.center_anchor)
+                    .or(self.restore_anchor)
+                    .unwrap_or(PageAnchor {
+                        page_index: self.current_page,
+                        page_x_fraction: 0.5,
+                        page_y_fraction: 0.5,
+                    });
+                (
+                    anchor.page_index,
+                    anchor.page_x_fraction,
+                    anchor.page_y_fraction,
+                )
+            }
+            DisplayMode::SinglePage => {
+                let anchor = self
+                    .single_center_anchor
+                    .or(self.restore_single_anchor)
+                    .unwrap_or(Vec2::splat(0.5));
+                (self.current_page, anchor.x, anchor.y)
+            }
+        };
+
+        SessionView {
+            page_index,
+            page_x,
+            page_y,
+            display: match self.display_mode {
+                DisplayMode::Continuous => SessionDisplayMode::Continuous,
+                DisplayMode::SinglePage => SessionDisplayMode::SinglePage,
+            },
+            zoom_mode: match self.zoom_mode {
+                ZoomMode::Fixed => SessionZoomMode::Fixed,
+                ZoomMode::FitWidth => SessionZoomMode::FitWidth,
+                ZoomMode::FitPage => SessionZoomMode::FitPage,
+            },
+            zoom: self.zoom,
+        }
+    }
+
+    // =================================================================
+    // ページ数と表示モードの変更
+    // =================================================================
+    pub(super) fn clamp_to_page_count(&mut self, page_count: usize) {
+        let last_page = page_count.saturating_sub(1);
+        self.current_page = self.current_page.min(last_page);
+        self.scroll_to_page = self.scroll_to_page.map(|page| page.min(last_page));
+        for anchor in [&mut self.center_anchor, &mut self.restore_anchor]
+            .into_iter()
+            .flatten()
+        {
+            // セッション位置は次のオープンがページ数を知る前に取得されるため、
+            // より短い置換 PDF でも範囲内に収める。
+            anchor.page_index = anchor.page_index.min(last_page);
+        }
+    }
+
+    /// 2 つの表示モード間で PDF の中央座標を引き継ぐ。
+    pub(super) fn switch_display_mode(&mut self, mode: DisplayMode) -> bool {
+        if self.display_mode == mode {
+            return false;
+        }
+
+        match (self.display_mode, mode) {
+            (DisplayMode::Continuous, DisplayMode::SinglePage) => {
+                let anchor = self.center_anchor.unwrap_or(PageAnchor {
+                    page_index: self.current_page,
+                    page_x_fraction: 0.5,
+                    page_y_fraction: 0.5,
+                });
+                self.current_page = anchor.page_index;
+                let normalized = Vec2::new(anchor.page_x_fraction, anchor.page_y_fraction);
+                self.single_center_anchor = Some(normalized);
+                self.restore_single_anchor = Some(normalized);
+                self.scroll_to_page = None;
+            }
+            (DisplayMode::SinglePage, DisplayMode::Continuous) => {
+                let normalized = self.single_center_anchor.unwrap_or(Vec2::splat(0.5));
+                let anchor = PageAnchor {
+                    page_index: self.current_page,
+                    page_x_fraction: normalized.x,
+                    page_y_fraction: normalized.y,
+                };
+                self.center_anchor = Some(anchor);
+                self.restore_anchor = Some(anchor);
+                self.scroll_to_page = None;
+            }
+            _ => unreachable!("LunaPDF has exactly two display modes"),
+        }
+        self.display_mode = mode;
+        self.continuous_arrow_position = None;
+        // どちらのポインタースクロールモードも現在の ScrollArea の座標系でオフセットを
+        // 保存する。モード切り替え時は別レイアウトを表示する前にアンカーと保留中の
+        // 2 軸移動を破棄しなければならない。
+        self.autoscroll = None;
+        self.pan_requested_offset = None;
+        true
+    }
+
+    // =================================================================
+    // 描画密度の更新と自動スクロールの中断
+    // =================================================================
+    /// 有効な表示密度を記録し、既存の描画要求が古い密度のデバイスピクセル座標を
+    /// 使っているかを報告する。
+    pub(super) fn update_render_density(&mut self, pixels_per_point: f32) -> bool {
+        let current_bits = pixels_per_point.to_bits();
+        let changed = self
+            .render_pixels_per_point_bits
+            .is_some_and(|previous_bits| previous_bits != current_bits);
+        self.render_pixels_per_point_bits = Some(current_bits);
+        changed
+    }
+
+    pub(super) fn stop_autoscroll(&mut self) {
+        self.autoscroll = None;
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct SinglePageWheelState {
     pub(super) accumulated_points: f32,
@@ -174,6 +376,9 @@ pub(super) struct SinglePageGeometry {
     pub(super) page_rect: Rect,
 }
 
+// =================================================================
+// ページ番号とページ内座標
+// =================================================================
 pub(super) fn adjacent_page_index(
     current: usize,
     page_count: usize,
@@ -184,6 +389,15 @@ pub(super) fn adjacent_page_index(
     (target != current).then_some(target)
 }
 
+/// 1 始まりのユーザーページ番号を既存の 0 始まりページインデックスへ変換する。
+pub(super) fn page_index_from_input(input: &str, page_count: usize) -> Option<usize> {
+    let page_number = input.trim().parse::<usize>().ok()?;
+    if page_number > page_count {
+        return None;
+    }
+    page_number.checked_sub(1)
+}
+
 /// ビューポート中心をズーム復元用のページ相対座標へ変換する。
 pub(super) fn normalized_page_point(page_rect: Rect, point: Pos2) -> Vec2 {
     Vec2::new(
@@ -192,6 +406,9 @@ pub(super) fn normalized_page_point(page_rect: Rect, point: Pos2) -> Vec2 {
     )
 }
 
+// =================================================================
+// 単ページ表示のホイール操作
+// =================================================================
 /// 生のホイールイベントを、上限付きの単一ページ移動ステップへ変換する。
 ///
 /// 端フラグはこのフレームの ScrollArea 処理前のスクロール位置を表す。
@@ -298,6 +515,9 @@ pub(super) fn reset_wheel_gesture(state: &mut SinglePageWheelState) {
     state.last_input_time = None;
 }
 
+// =================================================================
+// 自動スクロールの更新とマーカー表示
+// =================================================================
 pub(super) struct AutoscrollFrame {
     pub(super) anchor: Pos2,
 }
@@ -422,6 +642,9 @@ pub(super) fn paint_autoscroll_marker(ui: &egui::Ui, view_rect: Rect, anchor: Po
     painter.circle_filled(anchor, 2.0, stroke.color);
 }
 
+// =================================================================
+// 単ページの表示領域とスクロール位置
+// =================================================================
 /// 現在ページと先読みページで同じ中央揃えの ScrollArea 座標を構築する。
 pub(super) fn single_page_geometry(
     bounds: crate::domain::document::PageRect,
@@ -457,202 +680,6 @@ pub(super) fn single_page_centered_offset(
         desired.x.clamp(0.0, maximum.x),
         desired.y.clamp(0.0, maximum.y),
     )
-}
-
-impl ViewState {
-    /// 有効な表示密度を記録し、既存の描画要求が古い密度のデバイスピクセル座標を
-    /// 使っているかを報告する。
-    pub(super) fn update_render_density(&mut self, pixels_per_point: f32) -> bool {
-        let current_bits = pixels_per_point.to_bits();
-        let changed = self
-            .render_pixels_per_point_bits
-            .is_some_and(|previous_bits| previous_bits != current_bits);
-        self.render_pixels_per_point_bits = Some(current_bits);
-        changed
-    }
-
-    pub(super) fn stop_autoscroll(&mut self) {
-        self.autoscroll = None;
-    }
-
-    #[cfg(test)]
-    pub(super) fn new() -> Self {
-        Self::with_defaults(DisplayMode::Continuous, ZoomMode::FitWidth)
-    }
-
-    pub(super) fn with_defaults(display_mode: DisplayMode, zoom_mode: ZoomMode) -> Self {
-        Self {
-            display_mode,
-            zoom_mode,
-            zoom: 1.0,
-            current_page: 0,
-            scroll_to_page: (display_mode == DisplayMode::Continuous).then_some(0),
-            center_anchor: None,
-            restore_anchor: None,
-            single_center_anchor: None,
-            restore_single_anchor: None,
-            continuous_arrow_position: None,
-            single_wheel: SinglePageWheelState::default(),
-            autoscroll: None,
-            pan_requested_offset: None,
-            render_pixels_per_point_bits: None,
-            generation: 1,
-        }
-    }
-
-    pub(super) fn from_session(saved: SessionView) -> Self {
-        let display_mode = match saved.display {
-            SessionDisplayMode::Continuous => DisplayMode::Continuous,
-            SessionDisplayMode::SinglePage => DisplayMode::SinglePage,
-        };
-        let zoom_mode = match saved.zoom_mode {
-            SessionZoomMode::Fixed => ZoomMode::Fixed,
-            SessionZoomMode::FitWidth => ZoomMode::FitWidth,
-            SessionZoomMode::FitPage => ZoomMode::FitPage,
-        };
-        let page_anchor = PageAnchor {
-            page_index: saved.page_index,
-            page_x_fraction: saved.page_x,
-            page_y_fraction: saved.page_y,
-        };
-        let single_anchor = Vec2::new(saved.page_x, saved.page_y);
-
-        Self {
-            display_mode,
-            zoom_mode,
-            zoom: saved.zoom,
-            current_page: saved.page_index,
-            scroll_to_page: None,
-            center_anchor: (display_mode == DisplayMode::Continuous).then_some(page_anchor),
-            restore_anchor: (display_mode == DisplayMode::Continuous).then_some(page_anchor),
-            single_center_anchor: (display_mode == DisplayMode::SinglePage)
-                .then_some(single_anchor),
-            restore_single_anchor: (display_mode == DisplayMode::SinglePage)
-                .then_some(single_anchor),
-            continuous_arrow_position: None,
-            single_wheel: SinglePageWheelState::default(),
-            autoscroll: None,
-            pan_requested_offset: None,
-            render_pixels_per_point_bits: None,
-            generation: 1,
-        }
-    }
-
-    pub(super) fn to_session(&self) -> SessionView {
-        let (page_index, page_x, page_y) = match self.display_mode {
-            DisplayMode::Continuous => {
-                // キューされたページ移動はまだスクロール領域の中心を更新していないため、
-                // 前フレームのアンカーより優先する必要がある。
-                let anchor = self
-                    .scroll_to_page
-                    .map(|page_index| PageAnchor {
-                        page_index,
-                        page_x_fraction: 0.5,
-                        page_y_fraction: 0.5,
-                    })
-                    .or(self.center_anchor)
-                    .or(self.restore_anchor)
-                    .unwrap_or(PageAnchor {
-                        page_index: self.current_page,
-                        page_x_fraction: 0.5,
-                        page_y_fraction: 0.5,
-                    });
-                (
-                    anchor.page_index,
-                    anchor.page_x_fraction,
-                    anchor.page_y_fraction,
-                )
-            }
-            DisplayMode::SinglePage => {
-                let anchor = self
-                    .single_center_anchor
-                    .or(self.restore_single_anchor)
-                    .unwrap_or(Vec2::splat(0.5));
-                (self.current_page, anchor.x, anchor.y)
-            }
-        };
-
-        SessionView {
-            page_index,
-            page_x,
-            page_y,
-            display: match self.display_mode {
-                DisplayMode::Continuous => SessionDisplayMode::Continuous,
-                DisplayMode::SinglePage => SessionDisplayMode::SinglePage,
-            },
-            zoom_mode: match self.zoom_mode {
-                ZoomMode::Fixed => SessionZoomMode::Fixed,
-                ZoomMode::FitWidth => SessionZoomMode::FitWidth,
-                ZoomMode::FitPage => SessionZoomMode::FitPage,
-            },
-            zoom: self.zoom,
-        }
-    }
-
-    pub(super) fn clamp_to_page_count(&mut self, page_count: usize) {
-        let last_page = page_count.saturating_sub(1);
-        self.current_page = self.current_page.min(last_page);
-        self.scroll_to_page = self.scroll_to_page.map(|page| page.min(last_page));
-        for anchor in [&mut self.center_anchor, &mut self.restore_anchor]
-            .into_iter()
-            .flatten()
-        {
-            // セッション位置は次のオープンがページ数を知る前に取得されるため、
-            // より短い置換 PDF でも範囲内に収める。
-            anchor.page_index = anchor.page_index.min(last_page);
-        }
-    }
-
-    /// 2 つの表示モード間で PDF の中央座標を引き継ぐ。
-    pub(super) fn switch_display_mode(&mut self, mode: DisplayMode) -> bool {
-        if self.display_mode == mode {
-            return false;
-        }
-
-        match (self.display_mode, mode) {
-            (DisplayMode::Continuous, DisplayMode::SinglePage) => {
-                let anchor = self.center_anchor.unwrap_or(PageAnchor {
-                    page_index: self.current_page,
-                    page_x_fraction: 0.5,
-                    page_y_fraction: 0.5,
-                });
-                self.current_page = anchor.page_index;
-                let normalized = Vec2::new(anchor.page_x_fraction, anchor.page_y_fraction);
-                self.single_center_anchor = Some(normalized);
-                self.restore_single_anchor = Some(normalized);
-                self.scroll_to_page = None;
-            }
-            (DisplayMode::SinglePage, DisplayMode::Continuous) => {
-                let normalized = self.single_center_anchor.unwrap_or(Vec2::splat(0.5));
-                let anchor = PageAnchor {
-                    page_index: self.current_page,
-                    page_x_fraction: normalized.x,
-                    page_y_fraction: normalized.y,
-                };
-                self.center_anchor = Some(anchor);
-                self.restore_anchor = Some(anchor);
-                self.scroll_to_page = None;
-            }
-            _ => unreachable!("LunaPDF has exactly two display modes"),
-        }
-        self.display_mode = mode;
-        self.continuous_arrow_position = None;
-        // どちらのポインタースクロールモードも現在の ScrollArea の座標系でオフセットを
-        // 保存する。モード切り替え時は別レイアウトを表示する前にアンカーと保留中の
-        // 2 軸移動を破棄しなければならない。
-        self.autoscroll = None;
-        self.pan_requested_offset = None;
-        true
-    }
-}
-
-/// 1 始まりのユーザーページ番号を既存の 0 始まりページインデックスへ変換する。
-pub(super) fn page_index_from_input(input: &str, page_count: usize) -> Option<usize> {
-    let page_number = input.trim().parse::<usize>().ok()?;
-    if page_number > page_count {
-        return None;
-    }
-    page_number.checked_sub(1)
 }
 
 #[cfg(test)]

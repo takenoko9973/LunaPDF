@@ -76,6 +76,7 @@ impl SettingsStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::settings::{DefaultDisplayMode, DefaultZoomMode};
 
     #[test]
     fn wheel_settings_store_defaults_round_trips_and_stays_separate_from_session() {
@@ -121,5 +122,37 @@ mod tests {
         std::fs::write(&path, r#"{"wheel_scroll_speed": 301}"#).unwrap();
         assert!(store.load().is_err());
         assert_eq!(AppSettings::default().wheel_scroll_speed, 100);
+    }
+
+    #[test]
+    fn settings_round_trip_all_fields() {
+        let settings = AppSettings {
+            wheel_scroll_speed: 150,
+            default_display_mode: DefaultDisplayMode::SinglePage,
+            default_zoom_mode: DefaultZoomMode::FitPage,
+        };
+
+        let json = serde_json::to_string(&settings).unwrap();
+        let restored: AppSettings = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(restored, settings);
+    }
+
+    #[test]
+    fn legacy_settings_use_default_view_modes() {
+        let settings: AppSettings = serde_json::from_str(r#"{"wheel_scroll_speed": 150}"#).unwrap();
+
+        assert_eq!(settings.wheel_scroll_speed, 150);
+        assert_eq!(
+            settings.default_display_mode,
+            DefaultDisplayMode::Continuous
+        );
+        assert_eq!(settings.default_zoom_mode, DefaultZoomMode::FitWidth);
+    }
+
+    #[test]
+    fn settings_reject_fixed_default_zoom_and_unknown_fields() {
+        assert!(serde_json::from_str::<AppSettings>(r#"{"default_zoom_mode": "Fixed"}"#).is_err());
+        assert!(serde_json::from_str::<AppSettings>(r#"{"unknown_field": true}"#).is_err());
     }
 }

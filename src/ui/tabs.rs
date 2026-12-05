@@ -77,132 +77,9 @@ pub(crate) enum TabPointerAction {
     Close,
 }
 
-pub(crate) fn tab_pointer_action(
-    primary_clicked: bool,
-    middle_clicked: bool,
-) -> Option<TabPointerAction> {
-    if middle_clicked {
-        Some(TabPointerAction::Close)
-    } else if primary_clicked {
-        Some(TabPointerAction::Select)
-    } else {
-        None
-    }
-}
-
-/// 水平スクロールへ移行する場合も含め、均等なタブ幅を返す。
-pub(crate) fn tab_width_for_count(
-    available_width: f32,
-    tab_count: usize,
-    item_spacing: f32,
-    minimum_width: f32,
-    maximum_width: f32,
-) -> f32 {
-    if tab_count == 0 {
-        return 0.0;
-    }
-    let spacing_total = item_spacing * tab_count.saturating_sub(1) as f32;
-    let width_for_tabs = (available_width - spacing_total).max(0.0);
-    let equal_width = width_for_tabs / tab_count as f32;
-    equal_width.clamp(minimum_width, maximum_width)
-}
-
-/// 残りのタブ幅をテキストへ割り当てる前に閉じる操作領域を確保する。
-pub(crate) fn tab_content_rects(
-    tab_rect: Rect,
-    horizontal_padding: f32,
-    close_width: f32,
-    content_gap: f32,
-) -> TabContentRects {
-    let close = Rect::from_min_max(
-        Pos2::new(tab_rect.right() - close_width, tab_rect.top()),
-        tab_rect.right_bottom(),
-    );
-    let title = Rect::from_min_max(
-        Pos2::new(tab_rect.left() + horizontal_padding, tab_rect.top()),
-        Pos2::new(close.left() - content_gap, tab_rect.bottom()),
-    );
-    let selection = Rect::from_min_max(tab_rect.min, Pos2::new(close.left(), tab_rect.bottom()));
-    TabContentRects {
-        selection,
-        title,
-        close,
-    }
-}
-
-fn paint_document_tab(
-    ui: &egui::Ui,
-    tab_rect: Rect,
-    content: TabContentRects,
-    title: &str,
-    state: TabPaintState<'_>,
-) {
-    let pointer_over_tab = state.select_response.hovered() || state.close_response.hovered();
-    let (background, outline) = if state.selected {
-        (
-            ui.visuals().selection.bg_fill,
-            ui.visuals().selection.stroke,
-        )
-    } else if pointer_over_tab {
-        let hovered = &ui.visuals().widgets.hovered;
-        (hovered.weak_bg_fill, hovered.bg_stroke)
-    } else {
-        let inactive = &ui.visuals().widgets.inactive;
-        (inactive.weak_bg_fill, inactive.bg_stroke)
-    };
-    ui.painter()
-        .rect(tab_rect, 4.0, background, outline, StrokeKind::Inside);
-    if state.selected {
-        // 両ペインにはそれぞれ選択タブがあるため、共通UIの対象だけを下線で区別する。
-        ui.painter().line_segment(
-            [tab_rect.left_bottom(), tab_rect.right_bottom()],
-            Stroke::new(2.0, ui.visuals().selection.stroke.color),
-        );
-    }
-
-    let text_color = if state.selected {
-        ui.visuals().strong_text_color()
-    } else {
-        ui.visuals().text_color()
-    };
-    let mut title_job = egui::text::LayoutJob::single_section(
-        title.to_owned(),
-        egui::TextFormat {
-            font_id: egui::TextStyle::Button.resolve(ui.style()),
-            color: text_color,
-            ..Default::default()
-        },
-    );
-    title_job.wrap = egui::epaint::text::TextWrapping::truncate_at_width(content.title.width());
-    let title_galley = ui.fonts_mut(|fonts| fonts.layout_job(title_job));
-    let title_position = Pos2::new(
-        content.title.left(),
-        content.title.center().y - title_galley.size().y / 2.0,
-    );
-    ui.painter()
-        .with_clip_rect(content.title)
-        .galley(title_position, title_galley, text_color);
-
-    // 閉じる領域はタブ背景を共有し、ホバー時だけ局所的に塗る。旧来の枠付きボタンを
-    // 再現せずに、操作箇所を見つけられるようにする。
-    if state.can_close && state.close_response.hovered() {
-        ui.painter().rect_filled(
-            content.close.shrink(2.0),
-            3.0,
-            ui.visuals().widgets.hovered.weak_bg_fill,
-        );
-    }
-    let close_color = if state.can_close {
-        text_color
-    } else {
-        ui.visuals().weak_text_color()
-    };
-    let close_stroke = Stroke::new(TAB_CLOSE_ICON_STROKE_WIDTH, close_color);
-    for segment in close_icon_segments(content.close) {
-        ui.painter().line_segment(segment, close_stroke);
-    }
-}
-
+// =================================================================
+// タブバーとタブの描画
+// =================================================================
 pub(crate) fn show_tab_bar(
     ui: &mut egui::Ui,
     tabs: &TabState,
@@ -435,6 +312,122 @@ fn paint_tab_member(
     (select_response, close_response, can_close)
 }
 
+fn paint_document_tab(
+    ui: &egui::Ui,
+    tab_rect: Rect,
+    content: TabContentRects,
+    title: &str,
+    state: TabPaintState<'_>,
+) {
+    let pointer_over_tab = state.select_response.hovered() || state.close_response.hovered();
+    let (background, outline) = if state.selected {
+        (
+            ui.visuals().selection.bg_fill,
+            ui.visuals().selection.stroke,
+        )
+    } else if pointer_over_tab {
+        let hovered = &ui.visuals().widgets.hovered;
+        (hovered.weak_bg_fill, hovered.bg_stroke)
+    } else {
+        let inactive = &ui.visuals().widgets.inactive;
+        (inactive.weak_bg_fill, inactive.bg_stroke)
+    };
+    ui.painter()
+        .rect(tab_rect, 4.0, background, outline, StrokeKind::Inside);
+    if state.selected {
+        // 両ペインにはそれぞれ選択タブがあるため、共通UIの対象だけを下線で区別する。
+        ui.painter().line_segment(
+            [tab_rect.left_bottom(), tab_rect.right_bottom()],
+            Stroke::new(2.0, ui.visuals().selection.stroke.color),
+        );
+    }
+
+    let text_color = if state.selected {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().text_color()
+    };
+    let mut title_job = egui::text::LayoutJob::single_section(
+        title.to_owned(),
+        egui::TextFormat {
+            font_id: egui::TextStyle::Button.resolve(ui.style()),
+            color: text_color,
+            ..Default::default()
+        },
+    );
+    title_job.wrap = egui::epaint::text::TextWrapping::truncate_at_width(content.title.width());
+    let title_galley = ui.fonts_mut(|fonts| fonts.layout_job(title_job));
+    let title_position = Pos2::new(
+        content.title.left(),
+        content.title.center().y - title_galley.size().y / 2.0,
+    );
+    ui.painter()
+        .with_clip_rect(content.title)
+        .galley(title_position, title_galley, text_color);
+
+    // 閉じる領域はタブ背景を共有し、ホバー時だけ局所的に塗る。旧来の枠付きボタンを
+    // 再現せずに、操作箇所を見つけられるようにする。
+    if state.can_close && state.close_response.hovered() {
+        ui.painter().rect_filled(
+            content.close.shrink(2.0),
+            3.0,
+            ui.visuals().widgets.hovered.weak_bg_fill,
+        );
+    }
+    let close_color = if state.can_close {
+        text_color
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let close_stroke = Stroke::new(TAB_CLOSE_ICON_STROKE_WIDTH, close_color);
+    for segment in close_icon_segments(content.close) {
+        ui.painter().line_segment(segment, close_stroke);
+    }
+}
+
+/// 水平スクロールへ移行する場合も含め、均等なタブ幅を返す。
+pub(crate) fn tab_width_for_count(
+    available_width: f32,
+    tab_count: usize,
+    item_spacing: f32,
+    minimum_width: f32,
+    maximum_width: f32,
+) -> f32 {
+    if tab_count == 0 {
+        return 0.0;
+    }
+    let spacing_total = item_spacing * tab_count.saturating_sub(1) as f32;
+    let width_for_tabs = (available_width - spacing_total).max(0.0);
+    let equal_width = width_for_tabs / tab_count as f32;
+    equal_width.clamp(minimum_width, maximum_width)
+}
+
+/// 残りのタブ幅をテキストへ割り当てる前に閉じる操作領域を確保する。
+pub(crate) fn tab_content_rects(
+    tab_rect: Rect,
+    horizontal_padding: f32,
+    close_width: f32,
+    content_gap: f32,
+) -> TabContentRects {
+    let close = Rect::from_min_max(
+        Pos2::new(tab_rect.right() - close_width, tab_rect.top()),
+        tab_rect.right_bottom(),
+    );
+    let title = Rect::from_min_max(
+        Pos2::new(tab_rect.left() + horizontal_padding, tab_rect.top()),
+        Pos2::new(close.left() - content_gap, tab_rect.bottom()),
+    );
+    let selection = Rect::from_min_max(tab_rect.min, Pos2::new(close.left(), tab_rect.bottom()));
+    TabContentRects {
+        selection,
+        title,
+        close,
+    }
+}
+
+// =================================================================
+// ポインター操作と分割メニュー
+// =================================================================
 fn collect_tab_pointer_actions(
     tab_id: TabId,
     select: &egui::Response,
@@ -453,6 +446,19 @@ fn collect_tab_pointer_actions(
     }
     if can_close && close.clicked() {
         output.close = Some(tab_id);
+    }
+}
+
+pub(crate) fn tab_pointer_action(
+    primary_clicked: bool,
+    middle_clicked: bool,
+) -> Option<TabPointerAction> {
+    if middle_clicked {
+        Some(TabPointerAction::Close)
+    } else if primary_clicked {
+        Some(TabPointerAction::Select)
+    } else {
+        None
     }
 }
 
@@ -488,6 +494,9 @@ fn split_context_menu(
     });
 }
 
+// =================================================================
+// ドラッグプレビューと挿入位置の表示
+// =================================================================
 pub(crate) fn paint_tab_insertion_feedback(ui: &egui::Ui, output: &TabBarOutput) {
     let Some(pointer) = ui.input(|input| input.pointer.hover_pos()) else {
         return;
@@ -519,29 +528,6 @@ pub(crate) fn paint_tab_insertion_feedback(ui: &egui::Ui, output: &TabBarOutput)
             ],
             Stroke::new(2.0, ui.visuals().selection.stroke.color),
         );
-    }
-}
-
-pub(crate) fn tab_drag_preview_label(tabs: &TabState, source: TabDragSource) -> Option<String> {
-    let title = |tab_id| {
-        let index = tabs.tab_registry_index(tab_id)?;
-        let path = tabs.tabs()[index].path();
-        Some(
-            path.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.as_os_str().to_string_lossy().into_owned()),
-        )
-    };
-    match source {
-        TabDragSource::Tab(tab_id) => title(tab_id),
-        TabDragSource::Group(group_id) => {
-            let group = tabs.split_group(group_id)?;
-            Some(format!(
-                "{} ｜ {}",
-                title(group.tab(SplitSide::First))?,
-                title(group.tab(SplitSide::Second))?
-            ))
-        }
     }
 }
 
@@ -604,6 +590,32 @@ pub(crate) fn paint_tab_drag_preview(ui: &egui::Ui, tabs: &TabState, source: Tab
     );
 }
 
+pub(crate) fn tab_drag_preview_label(tabs: &TabState, source: TabDragSource) -> Option<String> {
+    let title = |tab_id| {
+        let index = tabs.tab_registry_index(tab_id)?;
+        let path = tabs.tabs()[index].path();
+        Some(
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.as_os_str().to_string_lossy().into_owned()),
+        )
+    };
+    match source {
+        TabDragSource::Tab(tab_id) => title(tab_id),
+        TabDragSource::Group(group_id) => {
+            let group = tabs.split_group(group_id)?;
+            Some(format!(
+                "{} ｜ {}",
+                title(group.tab(SplitSide::First))?,
+                title(group.tab(SplitSide::Second))?
+            ))
+        }
+    }
+}
+
+// =================================================================
+// 選択・閉じる操作後のスクロール
+// =================================================================
 pub(crate) fn tab_reveal_for_selection_change(
     previous: Option<usize>,
     selected: usize,

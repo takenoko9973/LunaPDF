@@ -46,7 +46,7 @@ Windows インストーラーは PDF の「プログラムから開く」候補�
 
 単ページ表示の縦ホイールは、ポインターが PDF ビュー上にあり、Ctrl キーなしの縦入力で、表示ページの端にすでにいる場合にページを移動する。ページ端へ到達させるホイール入力自体は隣のページへ移動させない。ページ全体が縦に収まる場合は端で止まらず、上下のホイール入力で前後ページへ移動する。Ctrl 付き、横向き、PDF ビュー外のホイール入力はこのページ移動に使わない。
 
-修飾キーなしの矢印キーは、連続表示と単ページ表示で同じ規則を使う。←／→ は現在ページの表示幅、↑／↓ は表示高さを実際のviewportと比較し、縦横を独立して判定する。操作軸で収まる場合は押下と所有したOSキーリピートごとに前後1ページへ移動する。大きい場合はページ内をスクロールし、長押しで端に到達したら停止する。押し始めから端であれば1ページだけ移動し、同じ長押しでは移動先のページ内だけをスクロールする。端を越えてページを移動するには、離して押し直す。遷移先は → なら左端、← なら右端、↓ なら上端、↑ なら下端から表示し、直交軸の位置は可能な限り維持する。先頭・末尾を越えない。入力欄、IME、メニュー、モーダルなどを優先し、分割表示ではフォーカス中のPDFだけを操作する。所有状態が切れた後のrepeatは操作に使わない。連続表示の矢印選択ページは通常の再描画で保持し、別の表示位置操作で既存のページ判定へ戻る。詳細と合成入力テストの記録は [keyboard-navigation.md](keyboard-navigation.md) を参照。実機のGUI／OS入力は未検証である。
+修飾キーなしの矢印キーは、連続表示と単ページ表示で同じ規則を使う。←／→ は現在ページの表示幅、↑／↓ は表示高さを実際のviewportと比較し、縦横を独立して判定する。操作軸で収まる場合は押下と所有したOSキーリピートごとに前後1ページへ移動する。大きい場合はページ内をスクロールし、長押しで端に到達したら停止する。押し始めから端であれば1ページだけ移動し、同じ長押しでは移動先のページ内だけをスクロールする。端を越えてページを移動するには、離して押し直す。遷移先は → なら左端、← なら右端、↓ なら上端、↑ なら下端から表示し、直交軸の位置は可能な限り維持する。先頭・末尾を越えない。入力欄、IME、メニュー、モーダルなどを優先し、分割表示ではフォーカス中のPDFだけを操作する。所有状態が切れた後のrepeatは操作に使わない。連続表示の矢印選択ページは通常の再描画で保持し、別の表示位置操作で既存のページ判定へ戻る。詳細と関連する合成入力テストは [keyboard-navigation.md](keyboard-navigation.md) を参照。実機のGUI／OS入力は未検証である。
 
 確認箇所：[src/app/navigation.rs](../../src/app/navigation.rs) の DisplayMode、ZoomMode、ViewState、ViewState::with_defaults、ArrowNavigationState、single_page_wheel_steps、[src/app.rs](../../src/app.rs) の handle_shortcuts、handle_arrow_navigation、move_page、update_fit_zoom、continuous_view、single_page_view、active_text_input_id、set_default_display_mode、set_default_zoom_mode、DocumentTab::new_with_defaults。
 
@@ -64,7 +64,7 @@ PDF の空白部分またはページ外の背景を左ドラッグすると、�
 
 確認箇所：[src/app/navigation.rs](../../src/app/navigation.rs) の update_autoscroll、autoscroll_velocity、[src/ui/viewport.rs](../../src/ui/viewport.rs) の PageViewport、[src/app.rs](../../src/app.rs) の set_wheel_scroll_speed、continuous_view、single_page_view、[src/domain/settings.rs](../../src/domain/settings.rs) の AppSettings。
 
-既存テスト宣言：[src/app/navigation.rs](../../src/app/navigation.rs) の single_page_wheel_ignores_control_horizontal_and_outside_input、autoscroll_is_active_only_between_start_and_stop_clicks、focus_loss_stops_active_autoscroll、[src/persistence/settings_store.rs](../../src/persistence/settings_store.rs) の wheel_settings_store_defaults_round_trips_and_stays_separate_from_session、[src/app/tests.rs](../../src/app/tests.rs) の wheel_speed_changes_normal_line_scroll_without_changing_point_input、[src/ui/viewport.rs](../../src/ui/viewport.rs) の gray_background_click_clears_and_drag_pans_in_two_axes。
+既存テスト宣言：[src/app/navigation.rs](../../src/app/navigation.rs) の single_page_wheel_ignores_control_horizontal_and_outside_input、autoscroll_is_active_only_between_start_and_stop_clicks、autoscroll_queues_an_offset_only_when_it_can_move、focus_loss_stops_active_autoscroll、[src/persistence/settings_store.rs](../../src/persistence/settings_store.rs) の wheel_settings_store_defaults_round_trips_and_stays_separate_from_session、[src/app/tests.rs](../../src/app/tests.rs) の wheel_speed_changes_normal_line_scroll_without_changing_point_input、stopped_autoscroll_uses_the_idle_repaint_interval、[src/ui/viewport.rs](../../src/ui/viewport.rs) の gray_background_click_clears_and_drag_pans_in_two_axes。
 
 ### PDF 内のリンク
 
@@ -76,7 +76,7 @@ PDF 内のリンクにポインターを合わせると、リンク領域を薄�
 
 外部 URL は前後の空白を除去し、制御文字を含まない `http://` または `https://` に限って既定のブラウザーに渡す。スキームの大文字と小文字は区別しない。対象外のスキームや文書の範囲外を指す内部リンクは起動対象から外す。ブラウザーの起動を依頼できなかった場合は、アプリのエラー表示に日本語の案内と詳細を表示する。
 
-確認箇所：[src/pdf/mupdf_backend.rs](../../src/pdf/mupdf_backend.rs) の load_text_snapshot、link_annotation_http_url、[src/ui/viewport.rs](../../src/ui/viewport.rs) の PageViewport::interact_at、[src/app.rs](../../src/app.rs) の continuous_view、single_page_view、activate_page_link、[src/platform/mod.rs](../../src/platform/mod.rs) の open_external_url。
+確認箇所：[src/pdf/mupdf_backend.rs](../../src/pdf/mupdf_backend.rs) の load_text_snapshot、link_annotation_http_url、[src/ui/viewport.rs](../../src/ui/viewport.rs) の PageViewport::interact_at、[src/app.rs](../../src/app.rs) の continuous_view、single_page_view、activate_page_link、[src/platform/mod.rs](../../src/platform/mod.rs) の external_http_url、open_external_url。
 
 既存テスト宣言：[src/pdf/mupdf_backend.rs](../../src/pdf/mupdf_backend.rs) の text_snapshot_extracts_only_http_urls_and_in_range_internal_links、[src/ui/viewport.rs](../../src/ui/viewport.rs) の pdf_link_hover_highlights_the_quad_and_prioritizes_the_destination_tooltip、pdf_link_activates_only_on_an_undragged_click_released_on_the_same_link、[src/app/tests.rs](../../src/app/tests.rs) の pdf_external_link_uses_url_opener_and_displays_errors_in_both_views、pdf_internal_link_jumps_in_the_clicked_split_pane_in_both_views、[src/platform/mod.rs](../../src/platform/mod.rs) の external_url_opener_rejects_unsupported_schemes_and_control_characters。
 
@@ -126,11 +126,11 @@ Windows のセッションファイルは %APPDATA%\LunaPDF\session.json、Linux
 
 メニューバーの「設定」メニューから、新規 PDF の既定表示方式・既定倍率モード、マウスホイールのスクロール速度、「前回のセッションを復元」、および Windows 専用の設定項目（印刷時の自動回転・既定の PDF アプリ設定）を操作できる。「前回のセッションを復元」の保存先は引き続き `session.json` である。
 
-`settings.json` には、ホイールのスクロール速度に加え、新規 PDF の既定表示方式（`default_display_mode`）と既定倍率モード（`default_zoom_mode`）を保存する。ホイール速度だけを記録した既存ファイルも読み込める。設定項目が未指定の場合は、その項目の既定値を使う。
+`settings.json` には、ホイールのスクロール速度に加え、新規 PDF の既定表示方式（`default_display_mode`）と既定倍率モード（`default_zoom_mode`）を保存する。ホイール速度だけを記録した既存ファイルも読み込める。設定項目が未指定の場合は、その項目の既定値を使う。セッションは schema 3 で保存し、schema 1 と 2 の保存内容は読み込み時に移行する。
 
 確認箇所：[src/domain/session.rs](../../src/domain/session.rs) の SessionState、SessionLayout、SessionView、[src/persistence/session_codec.rs](../../src/persistence/session_codec.rs) の decode_session、[src/persistence/session_store.rs](../../src/persistence/session_store.rs) の SessionStore、config_path_for_current_user、[src/persistence/settings_store.rs](../../src/persistence/settings_store.rs) の SettingsStore、[src/domain/settings.rs](../../src/domain/settings.rs) の AppSettings、DefaultDisplayMode、DefaultZoomMode、[src/app.rs](../../src/app.rs) の menu_bar、set_wheel_scroll_speed、set_default_display_mode、set_default_zoom_mode。
 
-既存テスト宣言：[src/domain/settings.rs](../../src/domain/settings.rs) の default_settings_use_continuous_fit_width_and_normal_wheel_speed、settings_round_trip_all_fields、legacy_settings_use_default_view_modes、settings_reject_fixed_default_zoom_and_unknown_fields、[src/app/tests.rs](../../src/app/tests.rs) の startup_restores_shared_order_split_focus_direction_and_ratio、startup_applies_loaded_wheel_speed_and_ui_changes_apply_and_persist_immediately、settings_updates_persist_immediately_without_overwriting_other_values、[src/persistence/settings_store.rs](../../src/persistence/settings_store.rs) の wheel_settings_store_defaults_round_trips_and_stays_separate_from_session。
+既存テスト宣言：[src/domain/settings.rs](../../src/domain/settings.rs) の default_settings_use_continuous_fit_width_and_normal_wheel_speed、[src/persistence/session_codec.rs](../../src/persistence/session_codec.rs) の schema_one_migrates_to_single_entries_and_defaults_colors、schema_two_migrates_visible_pair_and_preserves_old_bar_order、[src/persistence/settings_store.rs](../../src/persistence/settings_store.rs) の settings_round_trip_all_fields、legacy_settings_use_default_view_modes、settings_reject_fixed_default_zoom_and_unknown_fields、wheel_settings_store_defaults_round_trips_and_stays_separate_from_session、[src/app/tests.rs](../../src/app/tests.rs) の startup_restores_shared_order_split_focus_direction_and_ratio、startup_applies_loaded_wheel_speed_and_ui_changes_apply_and_persist_immediately、settings_updates_persist_immediately_without_overwriting_other_values。
 
 ## 10. 印刷、エラー、バージョン表示
 
@@ -140,7 +140,7 @@ Windows のセッションファイルは %APPDATA%\LunaPDF\session.json、Linux
 
 アプリケーション、選択中の文書、ページ番号入力、外部変更の競合などに対するエラーは画面上部に表示する。エラー要約に操作案内を添え、必要に応じて詳細も表示する。閉じる操作は各エラー状態を個別に扱う。
 
-「LunaPDF について」には、Cargo の package version を使ってバージョンを表示する。現在の確認対象では 0.2.1 である。
+「LunaPDF について」には、[`Cargo.toml`](../../Cargo.toml) の `[package].version` が `CARGO_PKG_VERSION` を通じて表示される。
 
 確認箇所：[src/app.rs](../../src/app.rs) の can_print、print、error_banner、document_failure_message、About 表示、menu_bar、[src/pdf/windows_print.rs](../../src/pdf/windows_print.rs) の show_print_dialog、print_selected_pages、[src/pdf/print_layout.rs](../../src/pdf/print_layout.rs)。配布物の version は Cargo package metadata から参照する。
 

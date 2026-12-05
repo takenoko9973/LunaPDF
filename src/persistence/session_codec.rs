@@ -262,7 +262,7 @@ fn validate_schema2_layout(layout: &SessionLayoutSchema2, tab_count: usize) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
     use crate::domain::session::{DisplayMode, SessionView, ZoomMode};
 
@@ -278,25 +278,6 @@ mod tests {
                 zoom: 1.5,
             },
         }
-    }
-
-    fn one_tab_state(directory: &Path) -> SessionState {
-        SessionState {
-            tabs: vec![tab(directory.join("paper.pdf"))],
-            layout: SessionLayout {
-                entries: vec![SessionEntry::Single { tab_index: 0 }],
-                active_tab: Some(0),
-            },
-            ..SessionState::default()
-        }
-    }
-
-    #[test]
-    fn default_and_empty_layout_are_schema_three() {
-        let state = SessionState::default();
-        assert_eq!(state.schema_version, 3);
-        assert!(state.validate().is_ok());
-        assert!(state.layout.entries.is_empty());
     }
 
     #[test]
@@ -392,54 +373,5 @@ mod tests {
             ]
         );
         assert_eq!(state.layout.active_tab, Some(1));
-    }
-
-    #[test]
-    fn malformed_membership_focus_and_split_values_are_rejected() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut state = one_tab_state(directory.path());
-        state.layout.entries.clear();
-        assert!(state.validate().is_err());
-        state.layout.entries = vec![SessionEntry::Single { tab_index: 1 }];
-        assert!(state.validate().is_err());
-        state.layout.entries = vec![SessionEntry::Split {
-            tab_indices: [0, 0],
-            direction: SplitDirection::Vertical,
-            ratio: 0.5,
-            focused_tab: 0,
-        }];
-        assert!(state.validate().is_err());
-        state.tabs.push(tab(directory.path().join("second.pdf")));
-        state.layout.entries = vec![SessionEntry::Split {
-            tab_indices: [0, 1],
-            direction: SplitDirection::Vertical,
-            ratio: 0.09,
-            focused_tab: 0,
-        }];
-        assert!(state.validate().is_err());
-        state.layout.entries = vec![SessionEntry::Split {
-            tab_indices: [0, 1],
-            direction: SplitDirection::Vertical,
-            ratio: 0.5,
-            focused_tab: 0,
-        }];
-        state.layout.active_tab = Some(1);
-        assert!(state.validate().is_err());
-    }
-
-    #[test]
-    fn paths_views_and_recent_colors_keep_existing_validation() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut state = one_tab_state(directory.path());
-        state.tabs[0].path = PathBuf::from("relative.pdf");
-        assert!(state.validate().is_err());
-        state.tabs[0].path = directory.path().join("folder/../paper.pdf");
-        assert!(state.validate().is_err());
-        state.tabs[0].path = directory.path().join("paper.pdf");
-        state.tabs[0].view.zoom = 4.1;
-        assert!(state.validate().is_err());
-        state.tabs[0].view.zoom = 1.0;
-        state.recent_annotation_colors = vec![[1, 2, 3], [1, 2, 3]];
-        assert!(state.validate().is_err());
     }
 }

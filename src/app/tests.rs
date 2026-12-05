@@ -5956,6 +5956,24 @@ fn diagnostics_ignores_stale_prefetch_failure_for_a_current_visible_request() {
     assert_eq!(app.diagnostics.phase(), DiagnosticsPhase::Startup);
 }
 
+#[test]
+fn resident_memory_sampling_reuses_cache_until_the_interval_elapses() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = PrototypeApp::from_startup(
+        Vec::new(),
+        SessionStore::new(directory.path().join("session.json")),
+    );
+    let start = Instant::now();
+    let expires = start + RESIDENT_MEMORY_SAMPLE_INTERVAL;
+    let before_expiry = expires - Duration::from_millis(1);
+
+    assert!(app.refresh_resident_memory(start, || Some(100)));
+    assert!(!app.refresh_resident_memory(before_expiry, || panic!("sample is still fresh")));
+    assert_eq!(app.resident_memory_sample, Some((start, Some(100))));
+    assert!(app.refresh_resident_memory(expires, || Some(200)));
+    assert_eq!(app.resident_memory_sample, Some((expires, Some(200))));
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn diagnostics_write_error_preserves_existing_app_error() {

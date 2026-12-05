@@ -447,6 +447,9 @@ struct SessionRestoreProgress {
     skipped: usize,
 }
 
+// =================================================================
+// 保存済みレイアウトから実行時のタブ構成への変換
+// =================================================================
 fn restored_runtime_layout(
     saved: &SessionLayout,
     runtime_tab_ids: &[Option<TabId>],
@@ -570,6 +573,9 @@ struct PaneUiOutput {
 }
 
 impl PrototypeApp {
+    // =================================================================
+    // アプリの初期化
+    // =================================================================
     /// アプリケーションを生成し、コマンドラインで指定された各 PDF を開く。
     pub(crate) fn new(
         creation_context: &eframe::CreationContext<'_>,
@@ -696,305 +702,200 @@ impl PrototypeApp {
         app
     }
 
-    fn request_repaint_after(&self, context: &egui::Context) {
-        let mut delay = repaint_delay(self.has_active_work(), self.has_external_wait());
-        let now = Instant::now();
-        let visible_indices = self.visible_indices();
-        if let Some(deadline) =
-            earliest_visible_fit_render_deadline(&self.documents, &visible_indices)
-        {
-            delay = delay.min(deadline.saturating_duration_since(now));
-        }
-        context.request_repaint_after(delay);
-    }
-
-    fn has_active_work(&self) -> bool {
-        self.ctrl_line_zoom_correction_active
-            || self.session_restore_progress.is_some()
-            || self.tab_drag.is_some()
-            || self
-                .annotation_editor
-                .as_ref()
-                .is_some_and(|editor| editor.mutation_in_flight)
-            || self.viewports.values().any(|viewport| {
-                viewport.primary_interaction_in_progress() || viewport.blank_pan_in_progress()
-            })
-            || self.documents.iter().any(DocumentTab::has_active_work)
-    }
-
-    fn has_external_wait(&self) -> bool {
-        self.documents
-            .iter()
-            .any(|document| document.external_candidate.is_some() || document.rename_scan_in_flight)
-    }
-
-    #[cfg(debug_assertions)]
-    fn collect_diagnostics_snapshot(&self) -> diagnostics::DiagnosticsSnapshot {
-        let visible_indices = self.visible_indices();
-        let active_index = self.active_index();
-        let documents = self
-            .documents
-            .iter()
-            .enumerate()
-            .map(|(index, document)| {
-                let containers = diagnostics::ContainerCounts {
-                    tiles: document.tiles.len(),
-                    pending_tiles: document.pending_tiles.len(),
-                    wanted_tiles: document.wanted_tiles.len(),
-                    visible_tiles: document.visible_tiles.len(),
-                    thumbnails: document.thumbnails.len(),
-                    pending_thumbnails: document.pending_thumbnails.len(),
-                    text_snapshots: document.text_snapshots.len(),
-                    pending_text_snapshots: document.pending_text_snapshots.len(),
-                    annotation_pages: document.annotation_pages.len(),
-                    pending_annotation_pages: document.pending_annotation_pages.len(),
-                    highlight_index_pages: document.highlight_index.pages.len(),
-                    highlight_index_items: document
-                        .highlight_index
-                        .pages
-                        .values()
-                        .map(Vec::len)
-                        .sum(),
-                    search_pages: document.search.pages().len(),
-                    search_matches: document.search.match_count(),
-                };
-                let worker = document
-                    .service
-                    .as_ref()
-                    .map(DocumentService::diagnostics_snapshot)
-                    .unwrap_or_default();
-                diagnostics::DocumentDiagnosticsSnapshot {
-                    document_id: document.document_id,
-                    state: match document.state {
-                        DocumentState::Opening => "opening",
-                        DocumentState::ReadyClean => "ready_clean",
-                        DocumentState::ReadyDirty => "ready_dirty",
-                        DocumentState::Saving => "saving",
-                        DocumentState::Suspended => "suspended",
-                        DocumentState::Error => "error",
-                    },
-                    active: active_index == Some(index),
-                    visible: visible_indices.contains(&index),
-                    containers,
-                    worker,
-                }
-            })
-            .collect();
-        diagnostics::DiagnosticsSnapshot::from_documents(
-            // memory-stats の physical_mem は Linux/macOS では RSS、Windows では Working Set
-            // に対応するため、値の意味を変換せずそのまま記録する。
-            self.resident_memory_sample.and_then(|(_, bytes)| bytes),
-            diagnostics::LruSnapshot {
-                count: self.gpu_lru.len(),
-                current_weight_bytes: self.gpu_lru.current_bytes(),
-                budget_bytes: self.gpu_lru.budget(),
-            },
-            diagnostics::LruSnapshot {
-                count: self.thumbnail_lru.len(),
-                current_weight_bytes: self.thumbnail_lru.current_bytes(),
-                budget_bytes: self.thumbnail_lru.budget(),
-            },
-            visible_indices.len(),
-            active_index.and_then(|index| {
-                self.documents
-                    .get(index)
-                    .map(|document| document.document_id)
-            }),
-            documents,
-        )
-    }
-
-    #[cfg(debug_assertions)]
-    fn sample_diagnostics(&mut self) {
-        let now = Instant::now();
-        let phase = self.diagnostics.phase();
-        if matches!(
-            phase,
-            diagnostics::DiagnosticsPhase::Startup | diagnostics::DiagnosticsPhase::DisplayPending
-        ) {
-            let visible_indices = self.visible_indices();
-            let readiness = visible_indices
-                .into_iter()
-                .filter_map(|index| self.documents.get(index))
-                .map(|document| {
-                    let unavailable = matches!(
-                        document.state,
-                        DocumentState::Error | DocumentState::Suspended
-                    ) || document
-                        .info
-                        .as_ref()
-                        .is_some_and(|info| info.page_bounds.is_empty());
-                    let has_visible_request = !document.visible_tiles.is_empty();
-                    let has_pending_visible_request = document
-                        .visible_tiles
-                        .iter()
-                        .any(|key| document.pending_tiles.contains_key(key));
-                    let has_visible_result = !document.visible_tiles.is_empty()
-                        && document
-                            .visible_tiles
-                            .iter()
-                            .all(|key| document.tiles.contains_key(key));
-                    diagnostics::DisplayReadiness {
-                        unavailable,
-                        render: document.initial_display_render,
-                        has_visible_request,
-                        has_pending_visible_request,
-                        has_visible_result,
-                    }
-                })
-                .collect::<Vec<_>>();
-            let allow_empty =
-                phase == diagnostics::DiagnosticsPhase::DisplayPending && self.documents.is_empty();
-            if diagnostics::display_is_stable(&readiness) {
-                // UI 側の既存 visible tile 要求と結果を境界に使い、イベント処理中へ同期書き込みを
-                // 挟まず、restore完了と表示到達点を別イベントとして記録する。
-                self.diagnostics.display_stable(now);
-            } else if diagnostics::display_is_unavailable(&readiness, allow_empty) {
-                // 描画失敗や表示不能文書は表示安定とは区別するが、診断の観測自体は継続する。
-                self.diagnostics.display_unavailable(now);
-            }
-        }
-        if self.diagnostics.sample_due(now) {
-            self.refresh_resident_memory(now);
-            let snapshot = self.collect_diagnostics_snapshot();
-            self.diagnostics.sample(now, &snapshot);
-        }
-        if let Some(error) = self.diagnostics.take_error() {
-            self.report_diagnostics_error(error);
-        }
-    }
-
-    #[cfg(debug_assertions)]
-    fn report_diagnostics_error(&mut self, error: String) {
-        self.error = Some(match self.error.take() {
-            Some(existing) => format!("{existing}\n{error}"),
-            None => error,
-        });
-    }
-
-    fn apply_wheel_scroll_speed(&self, context: &egui::Context) {
-        let line_scroll_speed =
-            crate::platform::line_scroll_speed(self.settings.wheel_scroll_speed);
-        context.memory_mut(|memory| {
-            memory.options.input_options.line_scroll_speed = line_scroll_speed;
-        });
-    }
-
-    fn set_wheel_scroll_speed(&mut self, context: &egui::Context, percent: u16) {
-        let settings = AppSettings {
-            wheel_scroll_speed: percent,
-            ..self.settings.clone()
-        };
-        if let Err(error) = settings.validate() {
-            self.error = Some(format!("マウスホイール設定が不正です。詳細: {error}"));
-            return;
-        }
-
-        self.settings = settings;
-        self.ctrl_line_zoom_correction_active = false;
-        self.apply_wheel_scroll_speed(context);
-        if let Err(error) = self.settings_store.save(&self.settings) {
-            self.error = Some(format!(
-                "マウスホイール設定を保存できませんでした。詳細: {error}"
-            ));
-        }
-    }
-
-    fn correct_ctrl_line_zoom_delta(
-        &mut self,
-        raw_events: &[Event],
-        zoom_delta: f32,
-        multi_touch_active: bool,
-        zoom_modifier: Modifiers,
-        configured_line_scroll_speed: f32,
-    ) -> f32 {
-        if multi_touch_active {
-            // egui の公開APIでは、multi-touch中のzoom_deltaはwheelより優先されるため、
-            // 平滑化中のLine残差を推測で分解せず、Touchの値をそのまま採用する。
-            self.ctrl_line_zoom_correction_active = false;
-            return zoom_delta;
-        }
-
-        let mut has_ctrl_line = false;
-        let mut has_other_zoom_input = false;
-        for event in raw_events {
-            match event {
-                Event::MouseWheel {
-                    unit, modifiers, ..
-                } if modifiers.matches_any(zoom_modifier) => match unit {
-                    MouseWheelUnit::Line => has_ctrl_line = true,
-                    MouseWheelUnit::Point | MouseWheelUnit::Page => {
-                        has_other_zoom_input = true;
-                    }
-                },
-                Event::Zoom(_) => has_other_zoom_input = true,
-                _ => {}
-            }
-        }
-
-        if has_other_zoom_input {
-            // wheel残差と同フレームの非Line入力はegui内部で合成され、公開APIから分解
-            // できない。新しい入力へLine補正を掛けず、公開されたzoom値をそのまま使う。
-            self.ctrl_line_zoom_correction_active = false;
-            return zoom_delta;
-        }
-        if has_ctrl_line {
-            self.ctrl_line_zoom_correction_active = true;
-        }
-        if zoom_delta == 1.0 {
-            if !has_ctrl_line {
-                self.ctrl_line_zoom_correction_active = false;
-            }
-            return zoom_delta;
-        }
-        if !self.ctrl_line_zoom_correction_active
-            || !configured_line_scroll_speed.is_finite()
-            || configured_line_scroll_speed <= 0.0
-        {
-            return zoom_delta;
-        }
-
-        // egui が既に LineDelta を configured_line_scroll_speed で倍率化しているため、
-        // Ctrl+Line の zoom だけ native の line_scroll_speed 相当へ戻す。Point や
-        // pinch の入力を同じ指数で補正しないよう、上のイベント分類を通った場合に限る。
-        let native_line_scroll_speed = egui::InputOptions::default().line_scroll_speed;
-        zoom_delta.powf(native_line_scroll_speed / configured_line_scroll_speed)
-    }
-
-    #[cfg(windows)]
-    fn refresh_default_apps_state(&mut self) {
-        self.default_apps_state = match query_default_app_state() {
-            Ok(state) => state,
-            Err(error) => DefaultAppState::Unavailable(error.to_string()),
-        };
-    }
-
-    fn set_default_display_mode(&mut self, mode: DefaultDisplayMode) {
-        if self.settings.default_display_mode == mode {
-            return;
-        }
-        self.settings.default_display_mode = mode;
-        if let Err(error) = self.settings_store.save(&self.settings) {
-            self.error = Some(format!(
-                "表示の既定設定を保存できませんでした。詳細: {error}"
-            ));
-        }
-    }
-
-    fn set_default_zoom_mode(&mut self, mode: DefaultZoomMode) {
-        if self.settings.default_zoom_mode == mode {
-            return;
-        }
-        self.settings.default_zoom_mode = mode;
-        if let Err(error) = self.settings_store.save(&self.settings) {
-            self.error = Some(format!(
-                "表示の既定設定を保存できませんでした。詳細: {error}"
-            ));
-        }
-    }
-
+    // =================================================================
+    // 文書を開く操作と外部からの要求
+    // =================================================================
     fn open_document(&mut self, path: PathBuf) {
         let _opened_index = self.open_document_with_intent(path, OpenIntent::User);
+    }
+
+    fn open_document_with_intent(
+        &mut self,
+        path: PathBuf,
+        intent: OpenIntent,
+    ) -> Option<OpenDocumentResult> {
+        let report_to_user = !matches!(&intent, OpenIntent::Restored { .. });
+        let restoring_from_session = matches!(&intent, OpenIntent::Restored { .. });
+        let restored_view = match intent {
+            OpenIntent::User => None,
+            OpenIntent::Restored { view } | OpenIntent::Reopened { view } => Some(view),
+        };
+        if !is_pdf_path(&path) {
+            if report_to_user {
+                self.error = Some(format!(
+                    "PDFファイルではないため開けません。拡張子が.pdfのファイルを選択してください。対象: {}",
+                    path.display()
+                ));
+            }
+            return None;
+        }
+
+        let previously_active = self.active_index();
+        let previously_visible = self.visible_indices();
+        match canonical_document_path(&path).map(|path| self.tabs.open(path)) {
+            Ok(OpenTabResult::Opened(index)) => {
+                let canonical_path = self.tabs.tabs()[index].path().to_path_buf();
+                let document_id = self.next_document_id;
+                self.next_document_id = self
+                    .next_document_id
+                    .checked_add(1)
+                    .expect("document IDs cannot exhaust u64");
+                let activity_sequence = self.next_activity_sequence();
+                let mut document = DocumentTab::new_with_defaults(
+                    document_id,
+                    canonical_path,
+                    activity_sequence,
+                    restored_view,
+                    self.settings.default_display_mode.into(),
+                    self.settings.default_zoom_mode.into(),
+                );
+                document.restoring_from_session = restoring_from_session;
+                self.documents.push(document);
+                self.activate_document(index, previously_active, &previously_visible);
+                if report_to_user {
+                    self.status = format!("Opening {}…", path.display());
+                    self.error = None;
+                }
+                Some(OpenDocumentResult::Pending(index))
+            }
+            Ok(OpenTabResult::SelectedExisting(index)) => {
+                self.activate_document(index, previously_active, &previously_visible);
+                if report_to_user {
+                    self.status = format!("Selected existing tab: {}", path.display());
+                    self.error = None;
+                }
+                Some(OpenDocumentResult::Existing(index))
+            }
+            Err(error) => {
+                if report_to_user {
+                    self.error = Some(format!(
+                        "PDFを開けませんでした。ファイルの場所とアクセス権限を確認してください。対象: {}。詳細: {error}",
+                        path.display()
+                    ));
+                }
+                None
+            }
+        }
+    }
+
+    /// ネイティブピッカーを開き、明示的に選択された PDF だけを渡す。
+    fn pick_pdf_and_open(&mut self) {
+        // ネイティブピッカーの間は PDF の操作面が一時的に置き換わるため、
+        // ダイアログから戻ったときにアンカーを再開してはならない。
+        self.stop_visible_autoscroll();
+        self.cancel_all_viewport_interactions();
+        let selected = rfd::FileDialog::new()
+            .add_filter("PDF", &["pdf"])
+            .pick_file();
+        if let Some(path) = selected {
+            self.open_document(path);
+        }
+    }
+
+    fn handle_dropped_files(&mut self, context: &egui::Context) {
+        let dropped_files = context.input(|input| input.raw.dropped_files.clone());
+        for file in dropped_files {
+            if let Some(path) = file.path {
+                self.open_document(path);
+            }
+        }
+    }
+
+    /// 既存プロセスから届いたPDFパスを、通常のユーザー操作と同じタブ追加経路へ渡す。
+    ///
+    /// 戻り値は、同じフレームに残っているOSの終了要求を抑止すべきかを表す。
+    fn receive_external_open_events(&mut self, context: &egui::Context) -> bool {
+        let mut external_request_received = false;
+        let events = self.external_open_events.try_iter().collect::<Vec<_>>();
+        for event in events {
+            match event {
+                Ok(paths) => {
+                    external_request_received = true;
+                    self.cancel_bulk_close_for_external_open();
+                    for path in paths {
+                        self.open_document(path);
+                    }
+                    // Windows側の前面化制限には従いつつ、最小化解除とフォーカス要求を
+                    // eguiのウィンドウ経路へまとめて送る。
+                    context.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    context.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                Err(error) => {
+                    self.error = Some(error);
+                }
+            }
+        }
+        external_request_received
+    }
+
+    fn cancel_bulk_close_for_external_open(&mut self) {
+        let bulk_confirmation = self
+            .close_confirmation
+            .as_ref()
+            .is_some_and(|confirmation| confirmation.scope != CloseScope::Tab);
+        let bulk_close_in_progress = self.window_close_pending
+            || self.close_all_pending
+            || bulk_confirmation
+            || self.allow_window_close
+            || self.session_close_failure.is_some();
+        if !bulk_close_in_progress {
+            return;
+        }
+
+        // 追加の起動要求は「アプリを使い続ける」意図である。保存中の処理自体は
+        // 完了させるが、その結果から終了シーケンスを再開させない。
+        if bulk_confirmation {
+            self.close_confirmation = None;
+        }
+        self.approved_window_documents.clear();
+        self.allow_window_close = false;
+        self.window_close_pending = false;
+        self.close_all_pending = false;
+        self.session_close_failure = None;
+    }
+
+    // =================================================================
+    // 外部変更の検出とファイル名の追跡
+    // =================================================================
+    /// 短いポーリングで安定した外部版だけを採用する。通知 API の一回限りのイベントでは
+    /// 0 byte・delete/recreate・atomic replace の途中状態を区別できないためである。
+    fn check_external_changes(&mut self) {
+        let accepted_scan_documents = self.receive_rename_scan_results();
+        if self.last_external_check.elapsed() < Duration::from_millis(300) {
+            return;
+        }
+        self.last_external_check = Instant::now();
+        for index in 0..self.documents.len() {
+            let Some(info) = self.documents[index].info.as_ref() else {
+                continue;
+            };
+            if self.documents[index].state == DocumentState::Opening {
+                continue;
+            }
+            let path = self.tabs.tabs()[index].path().to_path_buf();
+            let expected = info.version;
+            let current = read_document_version(&path).ok();
+            let document_id = self.documents[index].document_id;
+            if accepted_scan_documents.contains(&document_id) {
+                continue;
+            }
+            let editor_dirty = self.annotation_editor.as_ref().is_some_and(|editor| {
+                editor.document_id == document_id
+                    && (editor.is_dirty() || editor.mutation_in_flight)
+            });
+            let action = external_poll_action(ExternalPollInput {
+                expected,
+                current,
+                previous_candidate: self.documents[index].external_candidate,
+                failed_version: self.documents[index].failed_external_version,
+                reload_in_flight: self.documents[index].reload_in_flight,
+                suspended: self.documents[index].state == DocumentState::Suspended,
+                has_unsaved_changes: self.documents[index].has_unsaved_changes(),
+                editor_dirty,
+                conflict_pending: self.documents[index].external_conflict.is_some(),
+            });
+            self.apply_external_poll_action(index, path, action);
+        }
     }
 
     fn receive_rename_scan_results(&mut self) -> HashSet<u64> {
@@ -1190,47 +1091,9 @@ impl PrototypeApp {
         }
     }
 
-    /// 短いポーリングで安定した外部版だけを採用する。通知 API の一回限りのイベントでは
-    /// 0 byte・delete/recreate・atomic replace の途中状態を区別できないためである。
-    fn check_external_changes(&mut self) {
-        let accepted_scan_documents = self.receive_rename_scan_results();
-        if self.last_external_check.elapsed() < Duration::from_millis(300) {
-            return;
-        }
-        self.last_external_check = Instant::now();
-        for index in 0..self.documents.len() {
-            let Some(info) = self.documents[index].info.as_ref() else {
-                continue;
-            };
-            if self.documents[index].state == DocumentState::Opening {
-                continue;
-            }
-            let path = self.tabs.tabs()[index].path().to_path_buf();
-            let expected = info.version;
-            let current = read_document_version(&path).ok();
-            let document_id = self.documents[index].document_id;
-            if accepted_scan_documents.contains(&document_id) {
-                continue;
-            }
-            let editor_dirty = self.annotation_editor.as_ref().is_some_and(|editor| {
-                editor.document_id == document_id
-                    && (editor.is_dirty() || editor.mutation_in_flight)
-            });
-            let action = external_poll_action(ExternalPollInput {
-                expected,
-                current,
-                previous_candidate: self.documents[index].external_candidate,
-                failed_version: self.documents[index].failed_external_version,
-                reload_in_flight: self.documents[index].reload_in_flight,
-                suspended: self.documents[index].state == DocumentState::Suspended,
-                has_unsaved_changes: self.documents[index].has_unsaved_changes(),
-                editor_dirty,
-                conflict_pending: self.documents[index].external_conflict.is_some(),
-            });
-            self.apply_external_poll_action(index, path, action);
-        }
-    }
-
+    // =================================================================
+    // 外部変更との競合からの復旧
+    // =================================================================
     fn save_conflicted_document_as(&mut self, index: usize) {
         if !matches!(self.documents[index].save_as, SaveAsState::Idle)
             || self.documents[index].save_in_flight
@@ -1250,6 +1113,88 @@ impl PrototypeApp {
             )
             .save_file();
         self.begin_conflicted_document_save_as(index, selected);
+    }
+
+    fn begin_conflicted_document_save_as(&mut self, index: usize, selected: Option<PathBuf>) {
+        let Some(path) = selected else {
+            return;
+        };
+        let destination = match canonical_save_as_destination(&path) {
+            Ok(destination) => destination,
+            Err(error) => {
+                self.documents[index].error = Some(error);
+                return;
+            }
+        };
+        if self.tabs.tabs().iter().any(|tab| tab.path() == destination) {
+            self.documents[index].error = Some(
+                "別名保存先は既に開かれているタブです。編集版と既存タブを保護するため上書きを中止しました。"
+                    .to_owned(),
+            );
+            return;
+        }
+        let Some(source_version) = self.documents[index].info.as_ref().map(|info| info.version)
+        else {
+            return;
+        };
+        let expected_destination = match optional_document_version(&destination) {
+            Ok(version) => version,
+            Err(error) => {
+                self.documents[index].error = Some(format!(
+                    "別名保存先を確認できませんでした。保存先の権限を確認してください。詳細: {error}"
+                ));
+                return;
+            }
+        };
+        if expected_destination.is_some_and(|version| same_file_identity(version, source_version)) {
+            self.documents[index].error = Some(
+                "別名保存先は元PDFと同じファイル実体です。ハードリンクを含む上書きは中止しました。"
+                    .to_owned(),
+            );
+            return;
+        }
+        let request = SaveAsRequest {
+            path: destination,
+            expected_destination,
+        };
+        let document_id = self.documents[index].document_id;
+        if let Some(editor) = self.annotation_editor.as_mut().filter(|editor| {
+            editor.document_id == document_id && editor.custom_color_draft.is_some()
+        }) {
+            // 色の下書きは PDF へ送れる更新ではないため、WaitingEditorCommit に置くと
+            // 「戻る」だけでは保留を解消できず、別名保存とタブ終了を永久に塞いでしまう。
+            editor.notice = Some(
+                "カスタム色を「適用」または「戻る」で確定してから、もう一度別名保存を選択してください。"
+                    .to_owned(),
+            );
+            return;
+        }
+        if self.annotation_editor.as_ref().is_some_and(|editor| {
+            editor.document_id == document_id && (editor.is_dirty() || editor.mutation_in_flight)
+        }) {
+            self.documents[index].save_as = SaveAsState::WaitingEditorCommit(request);
+            if self
+                .annotation_editor
+                .as_ref()
+                .is_some_and(|editor| editor.is_dirty())
+            {
+                self.request_annotation_update(index);
+            }
+            return;
+        }
+        if self.documents[index].send(DocumentCommand::SaveAs {
+            path: request.path.clone(),
+            expected_destination: request.expected_destination,
+        }) {
+            self.documents[index].save_as = SaveAsState::Saving(request);
+            self.status = "編集版を別名保存しています…".to_owned();
+        } else {
+            self.documents[index].save_as = SaveAsState::Idle;
+            self.error = Some(
+                "PDFを別名保存できませんでした。文書処理が停止しているため、編集内容は保持されています。"
+                    .to_owned(),
+            );
+        }
     }
 
     fn request_conflicted_document_reload_confirmation(&mut self, document_id: u64) {
@@ -1364,121 +1309,9 @@ impl PrototypeApp {
         }
     }
 
-    fn begin_conflicted_document_save_as(&mut self, index: usize, selected: Option<PathBuf>) {
-        let Some(path) = selected else {
-            return;
-        };
-        let destination = match canonical_save_as_destination(&path) {
-            Ok(destination) => destination,
-            Err(error) => {
-                self.documents[index].error = Some(error);
-                return;
-            }
-        };
-        if self.tabs.tabs().iter().any(|tab| tab.path() == destination) {
-            self.documents[index].error = Some(
-                "別名保存先は既に開かれているタブです。編集版と既存タブを保護するため上書きを中止しました。"
-                    .to_owned(),
-            );
-            return;
-        }
-        let Some(source_version) = self.documents[index].info.as_ref().map(|info| info.version)
-        else {
-            return;
-        };
-        let expected_destination = match optional_document_version(&destination) {
-            Ok(version) => version,
-            Err(error) => {
-                self.documents[index].error = Some(format!(
-                    "別名保存先を確認できませんでした。保存先の権限を確認してください。詳細: {error}"
-                ));
-                return;
-            }
-        };
-        if expected_destination.is_some_and(|version| same_file_identity(version, source_version)) {
-            self.documents[index].error = Some(
-                "別名保存先は元PDFと同じファイル実体です。ハードリンクを含む上書きは中止しました。"
-                    .to_owned(),
-            );
-            return;
-        }
-        let request = SaveAsRequest {
-            path: destination,
-            expected_destination,
-        };
-        let document_id = self.documents[index].document_id;
-        if let Some(editor) = self.annotation_editor.as_mut().filter(|editor| {
-            editor.document_id == document_id && editor.custom_color_draft.is_some()
-        }) {
-            // 色の下書きは PDF へ送れる更新ではないため、WaitingEditorCommit に置くと
-            // 「戻る」だけでは保留を解消できず、別名保存とタブ終了を永久に塞いでしまう。
-            editor.notice = Some(
-                "カスタム色を「適用」または「戻る」で確定してから、もう一度別名保存を選択してください。"
-                    .to_owned(),
-            );
-            return;
-        }
-        if self.annotation_editor.as_ref().is_some_and(|editor| {
-            editor.document_id == document_id && (editor.is_dirty() || editor.mutation_in_flight)
-        }) {
-            self.documents[index].save_as = SaveAsState::WaitingEditorCommit(request);
-            if self
-                .annotation_editor
-                .as_ref()
-                .is_some_and(|editor| editor.is_dirty())
-            {
-                self.request_annotation_update(index);
-            }
-            return;
-        }
-        if self.documents[index].send(DocumentCommand::SaveAs {
-            path: request.path.clone(),
-            expected_destination: request.expected_destination,
-        }) {
-            self.documents[index].save_as = SaveAsState::Saving(request);
-            self.status = "編集版を別名保存しています…".to_owned();
-        } else {
-            self.documents[index].save_as = SaveAsState::Idle;
-            self.error = Some(
-                "PDFを別名保存できませんでした。文書処理が停止しているため、編集内容は保持されています。"
-                    .to_owned(),
-            );
-        }
-    }
-
-    /// ネイティブピッカーを開き、明示的に選択された PDF だけを渡す。
-    fn pick_pdf_and_open(&mut self) {
-        // ネイティブピッカーの間は PDF の操作面が一時的に置き換わるため、
-        // ダイアログから戻ったときにアンカーを再開してはならない。
-        self.stop_visible_autoscroll();
-        self.cancel_all_viewport_interactions();
-        let selected = rfd::FileDialog::new()
-            .add_filter("PDF", &["pdf"])
-            .pick_file();
-        if let Some(path) = selected {
-            self.open_document(path);
-        }
-    }
-
-    fn stop_visible_autoscroll(&mut self) {
-        for index in self.visible_indices() {
-            self.documents[index].view.stop_autoscroll();
-        }
-    }
-
-    fn cancel_all_viewport_interactions(&mut self) {
-        for viewport in self.viewports.values_mut() {
-            viewport.cancel_primary_interaction();
-        }
-    }
-
-    fn cancel_active_viewport_interaction(&mut self) {
-        let side = self.focused_side();
-        if let Some(viewport) = self.viewports.get_mut(&side) {
-            viewport.cancel_primary_interaction();
-        }
-    }
-
+    // =================================================================
+    // セッションの復元と保存内容
+    // =================================================================
     fn restore_session(&mut self, session: SessionState) {
         self.sidebar_open = session.sidebar_open;
         self.sidebar_tab = match session.sidebar_tab {
@@ -1532,137 +1365,206 @@ impl PrototypeApp {
         }
     }
 
-    fn open_document_with_intent(
-        &mut self,
-        path: PathBuf,
-        intent: OpenIntent,
-    ) -> Option<OpenDocumentResult> {
-        let report_to_user = !matches!(&intent, OpenIntent::Restored { .. });
-        let restoring_from_session = matches!(&intent, OpenIntent::Restored { .. });
-        let restored_view = match intent {
-            OpenIntent::User => None,
-            OpenIntent::Restored { view } | OpenIntent::Reopened { view } => Some(view),
+    fn finish_session_restore(&mut self, opened: bool) {
+        let progress = self
+            .session_restore_progress
+            .as_mut()
+            .expect("only pending restored tabs emit completion events");
+        progress.finish_one(opened);
+        let finished = progress.pending == 0;
+        self.status = progress.status();
+        if finished {
+            self.session_restore_progress = None;
+            #[cfg(debug_assertions)]
+            self.diagnostics.restore_complete(Instant::now());
+        }
+    }
+
+    fn current_session(&self) -> SessionState {
+        let mut session = SessionState {
+            restore_enabled: self.restore_enabled,
+            sidebar_open: self.sidebar_open,
+            sidebar_tab: match self.sidebar_tab {
+                SidebarTab::Outline => SessionSidebarTab::Outline,
+                SidebarTab::Thumbnails => SessionSidebarTab::Thumbnails,
+                SidebarTab::Highlights => SessionSidebarTab::Highlights,
+            },
+            recent_annotation_colors: self.recent_annotation_colors.clone(),
+            ..SessionState::default()
         };
-        if !is_pdf_path(&path) {
-            if report_to_user {
-                self.error = Some(format!(
-                    "PDFファイルではないため開けません。拡張子が.pdfのファイルを選択してください。対象: {}",
-                    path.display()
-                ));
-            }
-            return None;
-        }
-
-        let previously_active = self.active_index();
-        let previously_visible = self.visible_indices();
-        match canonical_document_path(&path).map(|path| self.tabs.open(path)) {
-            Ok(OpenTabResult::Opened(index)) => {
-                let canonical_path = self.tabs.tabs()[index].path().to_path_buf();
-                let document_id = self.next_document_id;
-                self.next_document_id = self
-                    .next_document_id
-                    .checked_add(1)
-                    .expect("document IDs cannot exhaust u64");
-                let activity_sequence = self.next_activity_sequence();
-                let mut document = DocumentTab::new_with_defaults(
-                    document_id,
-                    canonical_path,
-                    activity_sequence,
-                    restored_view,
-                    self.settings.default_display_mode.into(),
-                    self.settings.default_zoom_mode.into(),
-                );
-                document.restoring_from_session = restoring_from_session;
-                self.documents.push(document);
-                self.activate_document(index, previously_active, &previously_visible);
-                if report_to_user {
-                    self.status = format!("Opening {}…", path.display());
-                    self.error = None;
-                }
-                Some(OpenDocumentResult::Pending(index))
-            }
-            Ok(OpenTabResult::SelectedExisting(index)) => {
-                self.activate_document(index, previously_active, &previously_visible);
-                if report_to_user {
-                    self.status = format!("Selected existing tab: {}", path.display());
-                    self.error = None;
-                }
-                Some(OpenDocumentResult::Existing(index))
-            }
-            Err(error) => {
-                if report_to_user {
-                    self.error = Some(format!(
-                        "PDFを開けませんでした。ファイルの場所とアクセス権限を確認してください。対象: {}。詳細: {error}",
-                        path.display()
-                    ));
-                }
-                None
-            }
-        }
-    }
-
-    fn handle_dropped_files(&mut self, context: &egui::Context) {
-        let dropped_files = context.input(|input| input.raw.dropped_files.clone());
-        for file in dropped_files {
-            if let Some(path) = file.path {
-                self.open_document(path);
-            }
-        }
-    }
-
-    /// 既存プロセスから届いたPDFパスを、通常のユーザー操作と同じタブ追加経路へ渡す。
-    ///
-    /// 戻り値は、同じフレームに残っているOSの終了要求を抑止すべきかを表す。
-    fn receive_external_open_events(&mut self, context: &egui::Context) -> bool {
-        let mut external_request_received = false;
-        let events = self.external_open_events.try_iter().collect::<Vec<_>>();
-        for event in events {
-            match event {
-                Ok(paths) => {
-                    external_request_received = true;
-                    self.cancel_bulk_close_for_external_open();
-                    for path in paths {
-                        self.open_document(path);
+        session.tabs = self
+            .tabs
+            .tabs()
+            .iter()
+            .zip(&self.documents)
+            .map(|(tab, document)| SessionTab {
+                path: tab.path().to_path_buf(),
+                view: document.view.to_session(),
+            })
+            .collect();
+        session.layout.entries = self
+            .tabs
+            .entries()
+            .iter()
+            .map(|entry| match entry {
+                TabEntry::Single(tab_id) => SessionEntry::Single {
+                    tab_index: self
+                        .tabs
+                        .tab_registry_index(*tab_id)
+                        .expect("displayed tab must exist in registry"),
+                },
+                TabEntry::Split(group) => {
+                    let tab_indices = group.tabs().map(|tab_id| {
+                        self.tabs
+                            .tab_registry_index(tab_id)
+                            .expect("split member must exist in registry")
+                    });
+                    SessionEntry::Split {
+                        tab_indices,
+                        direction: match group.direction() {
+                            SplitDirection::Horizontal => SessionSplitDirection::Horizontal,
+                            SplitDirection::Vertical => SessionSplitDirection::Vertical,
+                        },
+                        ratio: group.ratio(),
+                        focused_tab: tab_indices[group.focused().index()],
                     }
-                    // Windows側の前面化制限には従いつつ、最小化解除とフォーカス要求を
-                    // eguiのウィンドウ経路へまとめて送る。
-                    context.send_viewport_cmd(ViewportCommand::Minimized(false));
-                    context.send_viewport_cmd(ViewportCommand::Focus);
                 }
-                Err(error) => {
-                    self.error = Some(error);
-                }
-            }
-        }
-        external_request_received
+            })
+            .collect();
+        session.layout.active_tab = self
+            .tabs
+            .active_tab_id()
+            .and_then(|tab_id| self.tabs.tab_registry_index(tab_id));
+        session
     }
 
-    fn cancel_bulk_close_for_external_open(&mut self) {
-        let bulk_confirmation = self
-            .close_confirmation
-            .as_ref()
-            .is_some_and(|confirmation| confirmation.scope != CloseScope::Tab);
-        let bulk_close_in_progress = self.window_close_pending
-            || self.close_all_pending
-            || bulk_confirmation
-            || self.allow_window_close
-            || self.session_close_failure.is_some();
-        if !bulk_close_in_progress {
+    // =================================================================
+    // 表示・入力の設定と既定のアプリ
+    // =================================================================
+    fn set_default_display_mode(&mut self, mode: DefaultDisplayMode) {
+        if self.settings.default_display_mode == mode {
+            return;
+        }
+        self.settings.default_display_mode = mode;
+        if let Err(error) = self.settings_store.save(&self.settings) {
+            self.error = Some(format!(
+                "表示の既定設定を保存できませんでした。詳細: {error}"
+            ));
+        }
+    }
+
+    fn set_default_zoom_mode(&mut self, mode: DefaultZoomMode) {
+        if self.settings.default_zoom_mode == mode {
+            return;
+        }
+        self.settings.default_zoom_mode = mode;
+        if let Err(error) = self.settings_store.save(&self.settings) {
+            self.error = Some(format!(
+                "表示の既定設定を保存できませんでした。詳細: {error}"
+            ));
+        }
+    }
+
+    fn apply_wheel_scroll_speed(&self, context: &egui::Context) {
+        let line_scroll_speed =
+            crate::platform::line_scroll_speed(self.settings.wheel_scroll_speed);
+        context.memory_mut(|memory| {
+            memory.options.input_options.line_scroll_speed = line_scroll_speed;
+        });
+    }
+
+    fn set_wheel_scroll_speed(&mut self, context: &egui::Context, percent: u16) {
+        let settings = AppSettings {
+            wheel_scroll_speed: percent,
+            ..self.settings.clone()
+        };
+        if let Err(error) = settings.validate() {
+            self.error = Some(format!("マウスホイール設定が不正です。詳細: {error}"));
             return;
         }
 
-        // 追加の起動要求は「アプリを使い続ける」意図である。保存中の処理自体は
-        // 完了させるが、その結果から終了シーケンスを再開させない。
-        if bulk_confirmation {
-            self.close_confirmation = None;
+        self.settings = settings;
+        self.ctrl_line_zoom_correction_active = false;
+        self.apply_wheel_scroll_speed(context);
+        if let Err(error) = self.settings_store.save(&self.settings) {
+            self.error = Some(format!(
+                "マウスホイール設定を保存できませんでした。詳細: {error}"
+            ));
         }
-        self.approved_window_documents.clear();
-        self.allow_window_close = false;
-        self.window_close_pending = false;
-        self.close_all_pending = false;
-        self.session_close_failure = None;
     }
 
+    fn correct_ctrl_line_zoom_delta(
+        &mut self,
+        raw_events: &[Event],
+        zoom_delta: f32,
+        multi_touch_active: bool,
+        zoom_modifier: Modifiers,
+        configured_line_scroll_speed: f32,
+    ) -> f32 {
+        if multi_touch_active {
+            // egui の公開APIでは、multi-touch中のzoom_deltaはwheelより優先されるため、
+            // 平滑化中のLine残差を推測で分解せず、Touchの値をそのまま採用する。
+            self.ctrl_line_zoom_correction_active = false;
+            return zoom_delta;
+        }
+
+        let mut has_ctrl_line = false;
+        let mut has_other_zoom_input = false;
+        for event in raw_events {
+            match event {
+                Event::MouseWheel {
+                    unit, modifiers, ..
+                } if modifiers.matches_any(zoom_modifier) => match unit {
+                    MouseWheelUnit::Line => has_ctrl_line = true,
+                    MouseWheelUnit::Point | MouseWheelUnit::Page => {
+                        has_other_zoom_input = true;
+                    }
+                },
+                Event::Zoom(_) => has_other_zoom_input = true,
+                _ => {}
+            }
+        }
+
+        if has_other_zoom_input {
+            // wheel残差と同フレームの非Line入力はegui内部で合成され、公開APIから分解
+            // できない。新しい入力へLine補正を掛けず、公開されたzoom値をそのまま使う。
+            self.ctrl_line_zoom_correction_active = false;
+            return zoom_delta;
+        }
+        if has_ctrl_line {
+            self.ctrl_line_zoom_correction_active = true;
+        }
+        if zoom_delta == 1.0 {
+            if !has_ctrl_line {
+                self.ctrl_line_zoom_correction_active = false;
+            }
+            return zoom_delta;
+        }
+        if !self.ctrl_line_zoom_correction_active
+            || !configured_line_scroll_speed.is_finite()
+            || configured_line_scroll_speed <= 0.0
+        {
+            return zoom_delta;
+        }
+
+        // egui が既に LineDelta を configured_line_scroll_speed で倍率化しているため、
+        // Ctrl+Line の zoom だけ native の line_scroll_speed 相当へ戻す。Point や
+        // pinch の入力を同じ指数で補正しないよう、上のイベント分類を通った場合に限る。
+        let native_line_scroll_speed = egui::InputOptions::default().line_scroll_speed;
+        zoom_delta.powf(native_line_scroll_speed / configured_line_scroll_speed)
+    }
+
+    #[cfg(windows)]
+    fn refresh_default_apps_state(&mut self) {
+        self.default_apps_state = match query_default_app_state() {
+            Ok(state) => state,
+            Err(error) => DefaultAppState::Unavailable(error.to_string()),
+        };
+    }
+
+    // =================================================================
+    // ショートカットとテキスト入力フォーカス
+    // =================================================================
     fn handle_shortcuts(&mut self, context: &egui::Context) {
         if !context.input(|input| input.focused) {
             // eframe は UI 非表示中も logic を呼ぶ。PDF ビューの描画を待たず、
@@ -1855,6 +1757,9 @@ impl PrototypeApp {
         self.active_text_input_id(context).is_some()
     }
 
+    // =================================================================
+    // ページ移動・ズーム・リンク
+    // =================================================================
     fn handle_arrow_navigation(&mut self, context: &egui::Context) -> Option<NavigationArrow> {
         // UI 構築前のショートカットとは分け、同フレームに開いたメニューや入力欄にも
         // 所有権を譲る。未知のフォーカス先も文書操作より優先する。
@@ -1904,8 +1809,111 @@ impl PrototypeApp {
         self.arrow_navigation.read(context, owner)
     }
 
+    fn move_page(&mut self, delta: isize) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        let Some(page_count) = tab.info.as_ref().map(|info| info.page_bounds.len()) else {
+            return;
+        };
+        let last_page = page_count.saturating_sub(1);
+        let target = tab
+            .view
+            .current_page
+            .saturating_add_signed(delta)
+            .min(last_page);
+        if target == tab.view.current_page {
+            return;
+        }
+        tab.jump_to_page(target);
+    }
+
+    fn submit_page_number(&mut self, index: usize, input: &str) {
+        let page_count = self.documents[index]
+            .info
+            .as_ref()
+            .map_or(0, |info| info.page_bounds.len());
+        if let Some(page_index) = page_index_from_input(input, page_count) {
+            let page_number = page_index + 1;
+            self.documents[index].jump_to_page(page_index);
+            self.documents[index].page_input = page_number.to_string();
+            self.documents[index].page_input_error = None;
+            return;
+        }
+        self.documents[index].page_input =
+            (self.documents[index].view.current_page + 1).to_string();
+        self.documents[index].page_input_error = Some(format!(
+            "ページ番号は 1 から {page_count} の範囲で入力してください"
+        ));
+    }
+
+    fn zoom_by(&mut self, factor: f32) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        let zoom = (tab.view.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        tab.set_zoom(zoom, ZoomMode::Fixed);
+    }
+
+    fn activate_page_link(&mut self, index: usize, target: PageLinkTarget) {
+        match target {
+            PageLinkTarget::InternalPage { page_index } => {
+                self.documents[index].jump_to_page(page_index);
+            }
+            PageLinkTarget::ExternalUrl(url) => {
+                #[cfg(not(test))]
+                let result = crate::platform::open_external_url(&url);
+                #[cfg(test)]
+                let result = (self.external_url_opener)(&url);
+                if let Err(error) = result {
+                    self.error = Some(format!(
+                        "リンクを既定のブラウザーで開けませんでした。詳細: {error}"
+                    ));
+                }
+            }
+        }
+    }
+
+    // =================================================================
+    // ポインター操作と自動スクロールの中断
+    // =================================================================
+    fn stop_visible_autoscroll(&mut self) {
+        for index in self.visible_indices() {
+            self.documents[index].view.stop_autoscroll();
+        }
+    }
+
+    fn cancel_all_viewport_interactions(&mut self) {
+        for viewport in self.viewports.values_mut() {
+            viewport.cancel_primary_interaction();
+        }
+    }
+
+    fn cancel_active_viewport_interaction(&mut self) {
+        let side = self.focused_side();
+        if let Some(viewport) = self.viewports.get_mut(&side) {
+            viewport.cancel_primary_interaction();
+        }
+    }
+
+    fn cancel_viewport_for_index(&mut self, index: usize) {
+        if let Some(side) = self.side_for_index(index)
+            && let Some(viewport) = self.viewports.get_mut(&side)
+        {
+            viewport.cancel_primary_interaction();
+        }
+    }
+
+    // =================================================================
+    // タブ選択と分割ペインのフォーカス
+    // =================================================================
     fn active_index(&self) -> Option<usize> {
         self.tabs.selected_index()
+    }
+
+    fn active_tab_mut(&mut self) -> Option<&mut DocumentTab> {
+        let index = self.active_index()?;
+        self.documents.get_mut(index)
     }
 
     fn visible_indices(&self) -> Vec<usize> {
@@ -1951,14 +1959,6 @@ impl PrototypeApp {
         }
     }
 
-    fn cancel_viewport_for_index(&mut self, index: usize) {
-        if let Some(side) = self.side_for_index(index)
-            && let Some(viewport) = self.viewports.get_mut(&side)
-        {
-            viewport.cancel_primary_interaction();
-        }
-    }
-
     fn sync_pane_viewports(&mut self) {
         let split_visible = self.tabs.active_split().is_some();
         self.viewports.retain(|side, viewport| {
@@ -1972,11 +1972,6 @@ impl PrototypeApp {
         if split_visible {
             self.viewports.entry(SplitSide::Second).or_default();
         }
-    }
-
-    fn next_activity_sequence(&mut self) -> u64 {
-        self.activity_sequence = self.activity_sequence.wrapping_add(1);
-        self.activity_sequence
     }
 
     fn activate_document(
@@ -2065,21 +2060,42 @@ impl PrototypeApp {
         }
     }
 
-    fn refresh_resident_memory(&mut self, now: Instant) -> bool {
+    fn select_next_tab(&mut self) {
+        let next_tab = self
+            .tabs
+            .next_entry_tab()
+            .and_then(|tab_id| self.tabs.tab_registry_index(tab_id));
+        if let Some(index) = next_tab {
+            self.select_tab(index);
+        }
+    }
+
+    // =================================================================
+    // 非アクティブ文書のサスペンド
+    // =================================================================
+    fn next_activity_sequence(&mut self) -> u64 {
+        self.activity_sequence = self.activity_sequence.wrapping_add(1);
+        self.activity_sequence
+    }
+
+    fn refresh_resident_memory(
+        &mut self,
+        now: Instant,
+        measure: impl FnOnce() -> Option<usize>,
+    ) -> bool {
         if self.resident_memory_sample.is_some_and(|(sampled_at, _)| {
             now.saturating_duration_since(sampled_at) < RESIDENT_MEMORY_SAMPLE_INTERVAL
         }) {
             return false;
         }
-        self.resident_memory_sample = Some((
-            now,
-            memory_stats::memory_stats().map(|memory| memory.physical_mem),
-        ));
+        self.resident_memory_sample = Some((now, measure()));
         true
     }
 
     fn maybe_suspend_inactive_document(&mut self) {
-        if !self.refresh_resident_memory(Instant::now()) {
+        if !self.refresh_resident_memory(Instant::now(), || {
+            memory_stats::memory_stats().map(|memory| memory.physical_mem)
+        }) {
             return;
         }
         let Some((_, Some(bytes))) = self.resident_memory_sample else {
@@ -2126,48 +2142,9 @@ impl PrototypeApp {
         );
     }
 
-    fn select_next_tab(&mut self) {
-        let next_tab = self
-            .tabs
-            .next_entry_tab()
-            .and_then(|tab_id| self.tabs.tab_registry_index(tab_id));
-        if let Some(index) = next_tab {
-            self.select_tab(index);
-        }
-    }
-
-    fn focus_blocking_annotation_editor(&mut self, only_index: Option<usize>) -> bool {
-        let Some(editor) = self
-            .annotation_editor
-            .as_ref()
-            .filter(|editor| editor.is_dirty() || editor.mutation_in_flight)
-        else {
-            return false;
-        };
-        let Some(index) = self
-            .documents
-            .iter()
-            .position(|document| document.document_id == editor.document_id)
-        else {
-            return false;
-        };
-        if only_index.is_some_and(|only_index| only_index != index) {
-            return false;
-        }
-        self.select_tab(index);
-        let editor = self
-            .annotation_editor
-            .as_mut()
-            .expect("the blocking editor was found above");
-        editor.notice = Some(if editor.mutation_in_flight {
-            "注釈処理の完了後にタブを閉じてください。".to_owned()
-        } else {
-            "タブを閉じる前に、注釈の変更を保存または破棄してください。".to_owned()
-        });
-        self.status = "注釈編集オーバーレイで変更を確定してください".to_owned();
-        true
-    }
-
+    // =================================================================
+    // タブのクローズと復元
+    // =================================================================
     fn close_tab(&mut self, index: usize) {
         if let Some(document) = self.documents.get_mut(index) {
             document.view.stop_autoscroll();
@@ -2206,6 +2183,13 @@ impl PrototypeApp {
             return;
         }
         self.close_tab_now(index);
+    }
+
+    fn close_tab_by_path(&mut self, path: &Path) {
+        let index = self.tabs.tabs().iter().position(|tab| tab.path() == path);
+        if let Some(index) = index {
+            self.close_tab_now(index);
+        }
     }
 
     fn request_close_all(&mut self) {
@@ -2272,28 +2256,6 @@ impl PrototypeApp {
             self.closed_tabs.push(closed_tab);
             self.status = "Tab closed".to_owned();
         }
-    }
-
-    fn restore_closed_tab(&mut self) {
-        if !self.can_restore_closed_tab() {
-            return;
-        }
-        let Some(closed_tab) = self.closed_tabs.pop() else {
-            return;
-        };
-        let _ = self.open_document_with_intent(
-            closed_tab.path,
-            OpenIntent::Reopened {
-                view: closed_tab.view,
-            },
-        );
-    }
-
-    fn can_restore_closed_tab(&self) -> bool {
-        !self.closed_tabs.is_empty()
-            && !self.window_close_pending
-            && !self.close_all_pending
-            && self.close_confirmation.is_none()
     }
 
     fn remove_tab_now(&mut self, index: usize) -> bool {
@@ -2382,37 +2344,31 @@ impl PrototypeApp {
         true
     }
 
-    fn remove_evicted_gpu_tiles(&mut self, evicted: Vec<(TileCacheKey, ())>) {
-        for (key, ()) in evicted {
-            if let Some(document) = self
-                .documents
-                .iter_mut()
-                .find(|document| document.document_id == key.document_id)
-            {
-                document.tiles.remove(&key);
-            }
+    fn restore_closed_tab(&mut self) {
+        if !self.can_restore_closed_tab() {
+            return;
         }
+        let Some(closed_tab) = self.closed_tabs.pop() else {
+            return;
+        };
+        let _ = self.open_document_with_intent(
+            closed_tab.path,
+            OpenIntent::Reopened {
+                view: closed_tab.view,
+            },
+        );
     }
 
-    fn remove_evicted_thumbnails(&mut self, evicted: Vec<(ThumbnailCacheKey, ())>) {
-        for (key, ()) in evicted {
-            if let Some(document) = self
-                .documents
-                .iter_mut()
-                .find(|document| document.document_id == key.document_id)
-            {
-                document.thumbnails.remove(&key);
-            }
-        }
+    fn can_restore_closed_tab(&self) -> bool {
+        !self.closed_tabs.is_empty()
+            && !self.window_close_pending
+            && !self.close_all_pending
+            && self.close_confirmation.is_none()
     }
 
-    fn close_tab_by_path(&mut self, path: &Path) {
-        let index = self.tabs.tabs().iter().position(|tab| tab.path() == path);
-        if let Some(index) = index {
-            self.close_tab_now(index);
-        }
-    }
-
+    // =================================================================
+    // ウィンドウのクローズとセッションの保存
+    // =================================================================
     fn handle_window_close(&mut self, context: &egui::Context, suppress_close: bool) {
         let close_requested = context.input(|input| input.viewport().close_requested());
         if close_requested {
@@ -2510,100 +2466,143 @@ impl PrototypeApp {
         context.send_viewport_cmd(ViewportCommand::Close);
     }
 
-    fn finish_session_restore(&mut self, opened: bool) {
-        let progress = self
-            .session_restore_progress
-            .as_mut()
-            .expect("only pending restored tabs emit completion events");
-        progress.finish_one(opened);
-        let finished = progress.pending == 0;
-        self.status = progress.status();
-        if finished {
-            self.session_restore_progress = None;
-            #[cfg(debug_assertions)]
-            self.diagnostics.restore_complete(Instant::now());
+    fn session_close_failure_dialog(&mut self, context: &egui::Context) {
+        let Some(message) = self.session_close_failure.clone() else {
+            return;
+        };
+        let modal = egui::Modal::new(Id::new("session-save-close-failure")).show(context, |ui| {
+            ui.heading("終了時の保存に失敗しました");
+            ui.label(&message);
+            ui.label("このエラーによってPDF文書は変更されていません。");
+            ui.horizontal(|ui| {
+                let retry = ui
+                    .button("再試行")
+                    .clicked()
+                    .then_some(SessionCloseDecision::Retry);
+                let exit = ui
+                    .button("保存せず終了")
+                    .clicked()
+                    .then_some(SessionCloseDecision::ExitWithoutSession);
+                let cancel = ui
+                    .button("キャンセル")
+                    .clicked()
+                    .then_some(SessionCloseDecision::Cancel);
+                retry.or(exit).or(cancel)
+            })
+            .inner
+        });
+
+        let decision = modal
+            .inner
+            .or_else(|| modal.should_close().then_some(SessionCloseDecision::Cancel));
+        if let Some(decision) = decision {
+            self.apply_session_close_decision(decision, message, context);
         }
     }
 
-    fn current_session(&self) -> SessionState {
-        let mut session = SessionState {
-            restore_enabled: self.restore_enabled,
-            sidebar_open: self.sidebar_open,
-            sidebar_tab: match self.sidebar_tab {
-                SidebarTab::Outline => SessionSidebarTab::Outline,
-                SidebarTab::Thumbnails => SessionSidebarTab::Thumbnails,
-                SidebarTab::Highlights => SessionSidebarTab::Highlights,
-            },
-            recent_annotation_colors: self.recent_annotation_colors.clone(),
-            ..SessionState::default()
-        };
-        session.tabs = self
-            .tabs
-            .tabs()
-            .iter()
-            .zip(&self.documents)
-            .map(|(tab, document)| SessionTab {
-                path: tab.path().to_path_buf(),
-                view: document.view.to_session(),
-            })
-            .collect();
-        session.layout.entries = self
-            .tabs
-            .entries()
-            .iter()
-            .map(|entry| match entry {
-                TabEntry::Single(tab_id) => SessionEntry::Single {
-                    tab_index: self
-                        .tabs
-                        .tab_registry_index(*tab_id)
-                        .expect("displayed tab must exist in registry"),
-                },
-                TabEntry::Split(group) => {
-                    let tab_indices = group.tabs().map(|tab_id| {
-                        self.tabs
-                            .tab_registry_index(tab_id)
-                            .expect("split member must exist in registry")
-                    });
-                    SessionEntry::Split {
-                        tab_indices,
-                        direction: match group.direction() {
-                            SplitDirection::Horizontal => SessionSplitDirection::Horizontal,
-                            SplitDirection::Vertical => SessionSplitDirection::Vertical,
-                        },
-                        ratio: group.ratio(),
-                        focused_tab: tab_indices[group.focused().index()],
-                    }
-                }
-            })
-            .collect();
-        session.layout.active_tab = self
-            .tabs
-            .active_tab_id()
-            .and_then(|tab_id| self.tabs.tab_registry_index(tab_id));
-        session
+    fn apply_session_close_decision(
+        &mut self,
+        decision: SessionCloseDecision,
+        message: String,
+        context: &egui::Context,
+    ) {
+        self.session_close_failure = None;
+        match decision {
+            SessionCloseDecision::Retry => self.prompt_next_window_document(context),
+            SessionCloseDecision::ExitWithoutSession => {
+                // この明示的な選択だけが、通常のクローズで必要なアトミックな保存なしに終了
+                // できる経路である。
+                self.allow_window_close = true;
+                self.window_close_pending = false;
+                self.close_confirmation = None;
+                context.send_viewport_cmd(ViewportCommand::Close);
+            }
+            SessionCloseDecision::Cancel => {
+                self.approved_window_documents.clear();
+                self.allow_window_close = false;
+                self.window_close_pending = false;
+                self.error = Some(message);
+                self.status = "Close canceled".to_owned();
+            }
+        }
     }
 
-    fn finish_save_for_close(&mut self, path: &Path, context: &egui::Context) {
+    // =================================================================
+    // 変更のある文書を閉じる際の確認
+    // =================================================================
+    fn focus_blocking_annotation_editor(&mut self, only_index: Option<usize>) -> bool {
+        let Some(editor) = self
+            .annotation_editor
+            .as_ref()
+            .filter(|editor| editor.is_dirty() || editor.mutation_in_flight)
+        else {
+            return false;
+        };
+        let Some(index) = self
+            .documents
+            .iter()
+            .position(|document| document.document_id == editor.document_id)
+        else {
+            return false;
+        };
+        if only_index.is_some_and(|only_index| only_index != index) {
+            return false;
+        }
+        self.select_tab(index);
+        let editor = self
+            .annotation_editor
+            .as_mut()
+            .expect("the blocking editor was found above");
+        editor.notice = Some(if editor.mutation_in_flight {
+            "注釈処理の完了後にタブを閉じてください。".to_owned()
+        } else {
+            "タブを閉じる前に、注釈の変更を保存または破棄してください。".to_owned()
+        });
+        self.status = "注釈編集オーバーレイで変更を確定してください".to_owned();
+        true
+    }
+
+    fn close_confirmation_dialog(&mut self, context: &egui::Context) {
         let Some(confirmation) = &self.close_confirmation else {
             return;
         };
-        let save_matches = confirmation.save_in_flight && confirmation.path == path;
-        if !save_matches {
-            return;
-        }
+        let file_name = confirmation
+            .path
+            .file_name()
+            .unwrap_or(confirmation.path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let save_in_flight = confirmation.save_in_flight;
 
-        let scope = confirmation.scope;
-        self.close_confirmation = None;
-        match scope {
-            CloseScope::Tab => self.saved_tab_to_close = Some(path.to_path_buf()),
-            CloseScope::AllTabs => {
-                self.approved_window_documents.insert(path.to_path_buf());
-                self.prompt_next_close_all_document();
-            }
-            CloseScope::Window => {
-                self.approved_window_documents.insert(path.to_path_buf());
-                self.prompt_next_window_document(context);
-            }
+        let modal = egui::Modal::new(Id::new("unsaved-document-close")).show(context, |ui| {
+            ui.heading("未保存のPDF編集があります");
+            ui.label(format!("{file_name} の変更を保存しますか？"));
+            ui.horizontal(|ui| {
+                let save = ui
+                    .add_enabled(!save_in_flight, egui::Button::new("保存"))
+                    .clicked()
+                    .then_some(CloseDecision::Save);
+                let discard = ui
+                    .add_enabled(!save_in_flight, egui::Button::new("破棄"))
+                    .clicked()
+                    .then_some(CloseDecision::Discard);
+                let cancel = ui
+                    .button(if save_in_flight {
+                        "開いたままにする"
+                    } else {
+                        "キャンセル"
+                    })
+                    .clicked()
+                    .then_some(CloseDecision::Cancel);
+                save.or(discard).or(cancel)
+            })
+            .inner
+        });
+
+        if let Some(decision) = modal.inner {
+            self.apply_close_decision(decision, context);
+        } else if modal.should_close() && !save_in_flight {
+            self.apply_close_decision(CloseDecision::Cancel, context);
         }
     }
 
@@ -2673,136 +2672,37 @@ impl PrototypeApp {
         }
     }
 
-    fn close_confirmation_dialog(&mut self, context: &egui::Context) {
+    fn finish_save_for_close(&mut self, path: &Path, context: &egui::Context) {
         let Some(confirmation) = &self.close_confirmation else {
             return;
         };
-        let file_name = confirmation
-            .path
-            .file_name()
-            .unwrap_or(confirmation.path.as_os_str())
-            .to_string_lossy()
-            .into_owned();
-        let save_in_flight = confirmation.save_in_flight;
-
-        let modal = egui::Modal::new(Id::new("unsaved-document-close")).show(context, |ui| {
-            ui.heading("未保存のPDF編集があります");
-            ui.label(format!("{file_name} の変更を保存しますか？"));
-            ui.horizontal(|ui| {
-                let save = ui
-                    .add_enabled(!save_in_flight, egui::Button::new("保存"))
-                    .clicked()
-                    .then_some(CloseDecision::Save);
-                let discard = ui
-                    .add_enabled(!save_in_flight, egui::Button::new("破棄"))
-                    .clicked()
-                    .then_some(CloseDecision::Discard);
-                let cancel = ui
-                    .button(if save_in_flight {
-                        "開いたままにする"
-                    } else {
-                        "キャンセル"
-                    })
-                    .clicked()
-                    .then_some(CloseDecision::Cancel);
-                save.or(discard).or(cancel)
-            })
-            .inner
-        });
-
-        if let Some(decision) = modal.inner {
-            self.apply_close_decision(decision, context);
-        } else if modal.should_close() && !save_in_flight {
-            self.apply_close_decision(CloseDecision::Cancel, context);
-        }
-    }
-
-    fn session_close_failure_dialog(&mut self, context: &egui::Context) {
-        let Some(message) = self.session_close_failure.clone() else {
+        let save_matches = confirmation.save_in_flight && confirmation.path == path;
+        if !save_matches {
             return;
-        };
-        let modal = egui::Modal::new(Id::new("session-save-close-failure")).show(context, |ui| {
-            ui.heading("終了時の保存に失敗しました");
-            ui.label(&message);
-            ui.label("このエラーによってPDF文書は変更されていません。");
-            ui.horizontal(|ui| {
-                let retry = ui
-                    .button("再試行")
-                    .clicked()
-                    .then_some(SessionCloseDecision::Retry);
-                let exit = ui
-                    .button("保存せず終了")
-                    .clicked()
-                    .then_some(SessionCloseDecision::ExitWithoutSession);
-                let cancel = ui
-                    .button("キャンセル")
-                    .clicked()
-                    .then_some(SessionCloseDecision::Cancel);
-                retry.or(exit).or(cancel)
-            })
-            .inner
-        });
-
-        let decision = modal
-            .inner
-            .or_else(|| modal.should_close().then_some(SessionCloseDecision::Cancel));
-        if let Some(decision) = decision {
-            self.apply_session_close_decision(decision, message, context);
         }
-    }
 
-    fn apply_session_close_decision(
-        &mut self,
-        decision: SessionCloseDecision,
-        message: String,
-        context: &egui::Context,
-    ) {
-        self.session_close_failure = None;
-        match decision {
-            SessionCloseDecision::Retry => self.prompt_next_window_document(context),
-            SessionCloseDecision::ExitWithoutSession => {
-                // この明示的な選択だけが、通常のクローズで必要なアトミックな保存なしに終了
-                // できる経路である。
-                self.allow_window_close = true;
-                self.window_close_pending = false;
-                self.close_confirmation = None;
-                context.send_viewport_cmd(ViewportCommand::Close);
+        let scope = confirmation.scope;
+        self.close_confirmation = None;
+        match scope {
+            CloseScope::Tab => self.saved_tab_to_close = Some(path.to_path_buf()),
+            CloseScope::AllTabs => {
+                self.approved_window_documents.insert(path.to_path_buf());
+                self.prompt_next_close_all_document();
             }
-            SessionCloseDecision::Cancel => {
-                self.approved_window_documents.clear();
-                self.allow_window_close = false;
-                self.window_close_pending = false;
-                self.error = Some(message);
-                self.status = "Close canceled".to_owned();
+            CloseScope::Window => {
+                self.approved_window_documents.insert(path.to_path_buf());
+                self.prompt_next_window_document(context);
             }
         }
     }
 
-    fn move_page(&mut self, delta: isize) {
-        let Some(tab) = self.active_tab_mut() else {
-            return;
-        };
-        let Some(page_count) = tab.info.as_ref().map(|info| info.page_bounds.len()) else {
-            return;
-        };
-        let last_page = page_count.saturating_sub(1);
-        let target = tab
-            .view
-            .current_page
-            .saturating_add_signed(delta)
-            .min(last_page);
-        if target == tab.view.current_page {
-            return;
-        }
-        tab.jump_to_page(target);
-    }
-
-    fn zoom_by(&mut self, factor: f32) {
-        let Some(tab) = self.active_tab_mut() else {
-            return;
-        };
-        let zoom = (tab.view.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
-        tab.set_zoom(zoom, ZoomMode::Fixed);
+    // =================================================================
+    // テキストのコピーとハイライトの作成
+    // =================================================================
+    fn can_copy_selection(&self) -> bool {
+        self.active_index()
+            .and_then(|index| self.documents[index].selection.as_ref())
+            .is_some()
     }
 
     fn copy_selection(&mut self, context: &egui::Context) {
@@ -2813,6 +2713,82 @@ impl PrototypeApp {
         self.status = "Selected text copied".to_owned();
     }
 
+    fn can_create_highlight(&self) -> bool {
+        let Some(index) = self.active_index() else {
+            return false;
+        };
+        self.documents[index]
+            .info
+            .as_ref()
+            .is_some_and(|info| info.highlight_capability.is_allowed())
+            && !self.documents[index].print_in_flight
+            && !self.documents[index].reload_in_flight
+            && matches!(self.documents[index].save_as, SaveAsState::Idle)
+            && self.documents[index]
+                .selection
+                .as_ref()
+                .is_some_and(|selection| !selection.quads.is_empty())
+    }
+
+    fn create_highlight(&mut self) {
+        if self.window_close_pending || self.close_all_pending || self.close_confirmation.is_some()
+        {
+            return;
+        }
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        if tab.reload_in_flight || !matches!(tab.save_as, SaveAsState::Idle) {
+            self.status = "外部PDFの再読み込みが完了するまで注釈を作成できません".to_owned();
+            return;
+        }
+        if tab.is_printing() {
+            return;
+        }
+        let highlight_capability = tab.info.as_ref().map(|info| info.highlight_capability);
+        let Some(highlight_capability) = highlight_capability else {
+            return;
+        };
+        if let Some(restriction) = highlight_capability.restriction() {
+            // アダプターが具体的な制限を報告するため、UI が保存不能な `dirty` タブを残す
+            // 独自の保存代替経路を作らない。
+            self.error = Some(format!(
+                "Highlightを作成できません。PDFの編集制限を確認してください。詳細: {restriction}"
+            ));
+            return;
+        }
+        let Some(selection) = &tab.selection else {
+            self.error =
+                Some("Highlightを作成できません。先に本文テキストを選択してください。".to_owned());
+            return;
+        };
+        if selection.quads.is_empty() {
+            self.error =
+                Some("Highlightを作成できません。テキストを選択し直してください。".to_owned());
+            return;
+        }
+
+        let request = HighlightRequest {
+            page_index: selection.page_index,
+            quads: selection.quads.clone(),
+        };
+        if tab.send(DocumentCommand::CreateHighlight(request)) {
+            // このローカル保留数で、MuPDF が文書ワーカーから `dirty` フラグを返す前の
+            // 競合を塞ぐ。
+            tab.pending_edits += 1;
+            tab.state = DocumentState::ReadyDirty;
+            self.status = "Creating PDF Highlight annotation…".to_owned();
+        } else {
+            self.error = Some(
+                "Highlightを作成できません。文書処理が停止しているため、タブを開き直してください。"
+                    .to_owned(),
+            );
+        }
+    }
+
+    // =================================================================
+    // 注釈エディター・候補選択・サイドバー操作
+    // =================================================================
     fn handle_annotation_ui_action(
         &mut self,
         index: usize,
@@ -2924,6 +2900,97 @@ impl PrototypeApp {
                     annotation.can_delete,
                 );
             }
+        }
+    }
+
+    fn annotation_candidate_picker(&mut self, context: &egui::Context) {
+        let Some(index) = self.active_index() else {
+            return;
+        };
+        let document_id = self.documents[index].document_id;
+        let revision = self.documents[index]
+            .info
+            .as_ref()
+            .map(|info| info.revision);
+        let Some(picker) = self.annotation_picker.as_ref().filter(|picker| {
+            picker.document_id == document_id && revision == Some(picker.revision)
+        }) else {
+            return;
+        };
+        let picker_revision = picker.revision;
+        let candidates = picker.candidates.clone();
+        let mut open = true;
+        let mut selected = None;
+        egui::Window::new("注釈を選択")
+            .id(Id::new(("annotation-picker", document_id)))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(context, |ui| {
+                ui.label("同じ位置に複数の注釈があります。");
+                for candidate in &candidates {
+                    if show_annotation_candidate_button(ui, candidate, candidate.can_edit).clicked()
+                    {
+                        selected = Some(candidate.id);
+                    }
+                }
+            });
+        if let Some(annotation_id) = selected {
+            self.annotation_picker = None;
+            self.open_annotation_editor(index, picker_revision, annotation_id);
+        } else if !open {
+            self.annotation_picker = None;
+        }
+    }
+
+    fn annotation_editor_overlay(&mut self, context: &egui::Context, bounds: Rect) {
+        let Some(index) = self.active_index() else {
+            return;
+        };
+        let document_id = self.documents[index].document_id;
+        let revision = self.documents[index]
+            .info
+            .as_ref()
+            .map(|info| info.revision);
+        let Some(editor) = self
+            .annotation_editor
+            .as_mut()
+            .filter(|editor| editor.document_id == document_id)
+        else {
+            return;
+        };
+        editor.stale = revision != Some(editor.revision);
+        if editor.stale {
+            // revision に束縛された xref は、別の編集や保存/再オープン後に更新してはならない。
+            // 表示中のバッファは明示的に破棄できる。
+            editor.notice = Some(
+                "PDFが変更されたため、この編集内容は保存できません。変更を破棄してください。"
+                    .to_owned(),
+            );
+        }
+        let editing_enabled = !self.documents[index].reload_in_flight;
+        let action = show_annotation_editor(
+            context,
+            bounds,
+            editor,
+            &mut self.recent_annotation_colors,
+            editing_enabled,
+        );
+        match action {
+            Some(AnnotationEditorAction::Close | AnnotationEditorAction::Discard) => {
+                self.annotation_editor = None;
+            }
+            Some(AnnotationEditorAction::Save) => {
+                self.request_annotation_update(index);
+            }
+            Some(AnnotationEditorAction::Delete) => {
+                let editor = self
+                    .annotation_editor
+                    .as_ref()
+                    .expect("delete action requires an open editor");
+                self.request_annotation_delete(index, editor.revision, editor.annotation_id);
+            }
+            None => {}
         }
     }
 
@@ -3056,60 +3123,33 @@ impl PrototypeApp {
         }
     }
 
-    fn create_highlight(&mut self) {
+    // =================================================================
+    // 編集の取り消し・保存・印刷
+    // =================================================================
+    fn can_undo(&self) -> bool {
         if self.window_close_pending || self.close_all_pending || self.close_confirmation.is_some()
         {
-            return;
+            return false;
         }
-        let Some(tab) = self.active_tab_mut() else {
-            return;
-        };
-        if tab.reload_in_flight || !matches!(tab.save_as, SaveAsState::Idle) {
-            self.status = "外部PDFの再読み込みが完了するまで注釈を作成できません".to_owned();
-            return;
+        if self.active_index().is_some_and(|index| {
+            let document_id = self.documents[index].document_id;
+            self.annotation_editor.as_ref().is_some_and(|editor| {
+                editor.document_id == document_id
+                    && (editor.is_dirty() || editor.mutation_in_flight)
+            })
+        }) {
+            return false;
         }
-        if tab.is_printing() {
-            return;
-        }
-        let highlight_capability = tab.info.as_ref().map(|info| info.highlight_capability);
-        let Some(highlight_capability) = highlight_capability else {
-            return;
-        };
-        if let Some(restriction) = highlight_capability.restriction() {
-            // アダプターが具体的な制限を報告するため、UI が保存不能な `dirty` タブを残す
-            // 独自の保存代替経路を作らない。
-            self.error = Some(format!(
-                "Highlightを作成できません。PDFの編集制限を確認してください。詳細: {restriction}"
-            ));
-            return;
-        }
-        let Some(selection) = &tab.selection else {
-            self.error =
-                Some("Highlightを作成できません。先に本文テキストを選択してください。".to_owned());
-            return;
-        };
-        if selection.quads.is_empty() {
-            self.error =
-                Some("Highlightを作成できません。テキストを選択し直してください。".to_owned());
-            return;
-        }
-
-        let request = HighlightRequest {
-            page_index: selection.page_index,
-            quads: selection.quads.clone(),
-        };
-        if tab.send(DocumentCommand::CreateHighlight(request)) {
-            // このローカル保留数で、MuPDF が文書ワーカーから `dirty` フラグを返す前の
-            // 競合を塞ぐ。
-            tab.pending_edits += 1;
-            tab.state = DocumentState::ReadyDirty;
-            self.status = "Creating PDF Highlight annotation…".to_owned();
-        } else {
-            self.error = Some(
-                "Highlightを作成できません。文書処理が停止しているため、タブを開き直してください。"
-                    .to_owned(),
-            );
-        }
+        self.active_index().is_some_and(|index| {
+            let tab = &self.documents[index];
+            !tab.edit_history.is_empty()
+                && !tab.undo_in_flight
+                && !tab.save_in_flight
+                && !tab.reload_in_flight
+                && matches!(tab.save_as, SaveAsState::Idle)
+                && !tab.print_in_flight
+                && tab.service.is_some()
+        })
     }
 
     fn undo(&mut self) {
@@ -3181,41 +3221,51 @@ impl PrototypeApp {
         }
     }
 
-    fn active_tab_mut(&mut self) -> Option<&mut DocumentTab> {
-        let index = self.active_index()?;
-        self.documents.get_mut(index)
+    fn can_print(&self) -> bool {
+        // ネイティブダイアログは文書ワーカー上で動くため、オープン、保存、印刷、終了確認、
+        // ワーカー不在は排他的に扱う。
+        self.active_index().is_some_and(|index| {
+            let tab = &self.documents[index];
+            tab.state != DocumentState::Opening
+                && tab.state != DocumentState::Suspended
+                && tab.state != DocumentState::Error
+                && !tab.save_in_flight
+                && !tab.reload_in_flight
+                && !tab.print_in_flight
+                && matches!(tab.save_as, SaveAsState::Idle)
+                && tab.service.is_some()
+                && tab.info.is_some()
+        }) && !self.window_close_pending
+            && !self.close_all_pending
+            && self.close_confirmation.is_none()
     }
 
-    fn tab_bar(&mut self, root_ui: &mut egui::Ui) -> Option<TabBarOutput> {
-        if self.documents.is_empty() {
-            return None;
-        }
-
-        let tab_to_reveal = self.tab_to_reveal.take();
-        let editor_dirty_document = self
-            .annotation_editor
-            .as_ref()
-            .filter(|editor| editor.is_dirty() || editor.mutation_in_flight)
-            .map(|editor| editor.document_id);
-        let mut output = None;
-        egui::Panel::top("tabs").show(root_ui, |ui| {
-            let result = show_tab_bar(ui, &self.tabs, tab_to_reveal, |index| {
-                let document = &self.documents[index];
-                TabPresentation {
-                    dirty: document.has_unsaved_changes()
-                        || editor_dirty_document == Some(document.document_id),
-                    can_close: !document.is_printing(),
-                }
-            });
-            self.apply_tab_bar_actions(&result);
-            if self.tab_drag.is_some() {
-                paint_tab_insertion_feedback(ui, &result);
+    fn print(&mut self) {
+        #[cfg(windows)]
+        {
+            if !self.can_print() {
+                return;
             }
-            output = Some(result);
-        });
-        output
+            let auto_rotate = self.auto_rotate_print;
+            let tab = self
+                .active_tab_mut()
+                .expect("can_print requires an active tab");
+            if tab.send(DocumentCommand::Print { auto_rotate }) {
+                tab.print_in_flight = true;
+                self.status = "印刷ダイアログを準備しています…".to_owned();
+            } else {
+                self.error = Some("印刷: 文書ワーカーを利用できません".to_owned());
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self.error = Some("このOSでは印刷に対応していません".to_owned());
+        }
     }
 
+    // =================================================================
+    // メニュー・ツールバー・ステータス表示
+    // =================================================================
     fn menu_bar(&mut self, root_ui: &mut egui::Ui) {
         let mut open_requested = false;
         let mut print_requested = false;
@@ -3817,116 +3867,6 @@ impl PrototypeApp {
         }
     }
 
-    fn submit_page_number(&mut self, index: usize, input: &str) {
-        let page_count = self.documents[index]
-            .info
-            .as_ref()
-            .map_or(0, |info| info.page_bounds.len());
-        if let Some(page_index) = page_index_from_input(input, page_count) {
-            let page_number = page_index + 1;
-            self.documents[index].jump_to_page(page_index);
-            self.documents[index].page_input = page_number.to_string();
-            self.documents[index].page_input_error = None;
-            return;
-        }
-        self.documents[index].page_input =
-            (self.documents[index].view.current_page + 1).to_string();
-        self.documents[index].page_input_error = Some(format!(
-            "ページ番号は 1 から {page_count} の範囲で入力してください"
-        ));
-    }
-
-    fn can_copy_selection(&self) -> bool {
-        self.active_index()
-            .and_then(|index| self.documents[index].selection.as_ref())
-            .is_some()
-    }
-
-    fn can_create_highlight(&self) -> bool {
-        let Some(index) = self.active_index() else {
-            return false;
-        };
-        self.documents[index]
-            .info
-            .as_ref()
-            .is_some_and(|info| info.highlight_capability.is_allowed())
-            && !self.documents[index].print_in_flight
-            && !self.documents[index].reload_in_flight
-            && matches!(self.documents[index].save_as, SaveAsState::Idle)
-            && self.documents[index]
-                .selection
-                .as_ref()
-                .is_some_and(|selection| !selection.quads.is_empty())
-    }
-
-    fn can_undo(&self) -> bool {
-        if self.window_close_pending || self.close_all_pending || self.close_confirmation.is_some()
-        {
-            return false;
-        }
-        if self.active_index().is_some_and(|index| {
-            let document_id = self.documents[index].document_id;
-            self.annotation_editor.as_ref().is_some_and(|editor| {
-                editor.document_id == document_id
-                    && (editor.is_dirty() || editor.mutation_in_flight)
-            })
-        }) {
-            return false;
-        }
-        self.active_index().is_some_and(|index| {
-            let tab = &self.documents[index];
-            !tab.edit_history.is_empty()
-                && !tab.undo_in_flight
-                && !tab.save_in_flight
-                && !tab.reload_in_flight
-                && matches!(tab.save_as, SaveAsState::Idle)
-                && !tab.print_in_flight
-                && tab.service.is_some()
-        })
-    }
-
-    fn can_print(&self) -> bool {
-        // ネイティブダイアログは文書ワーカー上で動くため、オープン、保存、印刷、終了確認、
-        // ワーカー不在は排他的に扱う。
-        self.active_index().is_some_and(|index| {
-            let tab = &self.documents[index];
-            tab.state != DocumentState::Opening
-                && tab.state != DocumentState::Suspended
-                && tab.state != DocumentState::Error
-                && !tab.save_in_flight
-                && !tab.reload_in_flight
-                && !tab.print_in_flight
-                && matches!(tab.save_as, SaveAsState::Idle)
-                && tab.service.is_some()
-                && tab.info.is_some()
-        }) && !self.window_close_pending
-            && !self.close_all_pending
-            && self.close_confirmation.is_none()
-    }
-
-    fn print(&mut self) {
-        #[cfg(windows)]
-        {
-            if !self.can_print() {
-                return;
-            }
-            let auto_rotate = self.auto_rotate_print;
-            let tab = self
-                .active_tab_mut()
-                .expect("can_print requires an active tab");
-            if tab.send(DocumentCommand::Print { auto_rotate }) {
-                tab.print_in_flight = true;
-                self.status = "印刷ダイアログを準備しています…".to_owned();
-            } else {
-                self.error = Some("印刷: 文書ワーカーを利用できません".to_owned());
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            self.error = Some("このOSでは印刷に対応していません".to_owned());
-        }
-    }
-
     fn status_panel(&self, _root_ui: &mut egui::Ui) {
         #[cfg(debug_assertions)]
         egui::Panel::bottom("debug-status").show(_root_ui, |ui| {
@@ -4074,6 +4014,259 @@ impl PrototypeApp {
         });
     }
 
+    // =================================================================
+    // タブバーとドラッグ＆ドロップ
+    // =================================================================
+    fn tab_bar(&mut self, root_ui: &mut egui::Ui) -> Option<TabBarOutput> {
+        if self.documents.is_empty() {
+            return None;
+        }
+
+        let tab_to_reveal = self.tab_to_reveal.take();
+        let editor_dirty_document = self
+            .annotation_editor
+            .as_ref()
+            .filter(|editor| editor.is_dirty() || editor.mutation_in_flight)
+            .map(|editor| editor.document_id);
+        let mut output = None;
+        egui::Panel::top("tabs").show(root_ui, |ui| {
+            let result = show_tab_bar(ui, &self.tabs, tab_to_reveal, |index| {
+                let document = &self.documents[index];
+                TabPresentation {
+                    dirty: document.has_unsaved_changes()
+                        || editor_dirty_document == Some(document.document_id),
+                    can_close: !document.is_printing(),
+                }
+            });
+            self.apply_tab_bar_actions(&result);
+            if self.tab_drag.is_some() {
+                paint_tab_insertion_feedback(ui, &result);
+            }
+            output = Some(result);
+        });
+        output
+    }
+
+    fn apply_tab_bar_actions(&mut self, output: &TabBarOutput) {
+        if let Some(source) = output.drag_started {
+            self.tab_drag = Some(TabDragState { source });
+        }
+        if let Some(tab_id) = output.select
+            && let Some(index) = self.tabs.tab_registry_index(tab_id)
+        {
+            self.select_tab(index);
+        }
+        if let Some(tab_id) = output.close
+            && let Some(index) = self.tabs.tab_registry_index(tab_id)
+        {
+            self.close_tab(index);
+        }
+        let Some(action) = output.menu_action else {
+            return;
+        };
+        let previous = self.active_index();
+        let previously_visible = self.visible_indices();
+        let transition_tabs = match action {
+            SplitMenuAction::Swap(group_id) => self
+                .tabs
+                .split_group(group_id)
+                .map(|group| group.tabs().to_vec())
+                .unwrap_or_default(),
+            SplitMenuAction::Unsplit(group_id) => self
+                .tabs
+                .split_group(group_id)
+                .map(|group| vec![group.tab(SplitSide::Second)])
+                .unwrap_or_default(),
+            SplitMenuAction::SetDirection(_, _) => Vec::new(),
+        };
+        let changed = match action {
+            SplitMenuAction::SetDirection(group_id, direction) => {
+                self.tabs.set_split_direction(group_id, direction)
+            }
+            SplitMenuAction::Swap(group_id) => self.tabs.swap_split_members(group_id),
+            SplitMenuAction::Unsplit(group_id) => self.tabs.unsplit(group_id),
+        };
+        if changed {
+            for tab_id in transition_tabs {
+                if let Some(index) = self.tabs.tab_registry_index(tab_id) {
+                    self.documents[index].prepare_for_pane_transition();
+                }
+            }
+            self.cancel_all_viewport_interactions();
+            self.sync_pane_viewports();
+            if let Some(index) = self.active_index() {
+                self.activate_document(index, previous, &previously_visible);
+            }
+        }
+    }
+
+    fn paint_pdf_drop_feedback(
+        &self,
+        ui: &egui::Ui,
+        tab_bar: Option<&TabBarOutput>,
+        outputs: &[PaneUiOutput],
+    ) {
+        let Some(drag) = self.tab_drag else {
+            return;
+        };
+        let TabDragSource::Tab(dragged_tab) = drag.source else {
+            return;
+        };
+        let Some(pointer) = ui.input(|input| input.pointer.hover_pos()) else {
+            return;
+        };
+        if foreground_layer_blocks_pane_input(ui.ctx().layer_id_at(pointer))
+            || tab_bar.is_some_and(|bar| bar.bar_rect.contains(pointer))
+        {
+            return;
+        }
+        if outputs.len() == 1
+            && outputs[0].tab_id != dragged_tab
+            && let Some(placement) = split_drop_placement(outputs[0].pdf_rect, pointer)
+        {
+            let highlight = split_drop_highlight(outputs[0].pdf_rect, placement);
+            ui.painter().rect_filled(
+                highlight,
+                4.0,
+                ui.visuals().selection.bg_fill.gamma_multiply(0.35),
+            );
+        } else if outputs.len() == 2
+            && let Some(target) = outputs
+                .iter()
+                .find(|output| output.tab_id != dragged_tab && output.pdf_rect.contains(pointer))
+        {
+            ui.painter().rect_filled(
+                target.pdf_rect,
+                4.0,
+                ui.visuals().selection.bg_fill.gamma_multiply(0.25),
+            );
+        }
+    }
+
+    fn finish_tab_drag(
+        &mut self,
+        ui: &egui::Ui,
+        tab_bar: Option<&TabBarOutput>,
+        outputs: &[PaneUiOutput],
+    ) {
+        let Some(tab_bar) = tab_bar else {
+            return;
+        };
+        if !tab_bar.drag_released {
+            return;
+        }
+        let Some(drag) = self.tab_drag.take() else {
+            return;
+        };
+        let Some(pointer) = ui.input(|input| input.pointer.hover_pos()) else {
+            return;
+        };
+        if foreground_layer_blocks_pane_input(ui.ctx().layer_id_at(pointer)) {
+            return;
+        }
+        let previous = self.active_index();
+        let previously_visible = self.visible_indices();
+        let mut changed = false;
+        let mut transitioned_tabs = Vec::new();
+        if tab_bar.bar_rect.contains(pointer) {
+            let insertion = tab_insertion_index(&tab_bar.entry_rects, pointer.x);
+            changed = match drag.source {
+                TabDragSource::Group(group_id) => self.tabs.reorder_split(group_id, insertion),
+                TabDragSource::Tab(tab_id) => {
+                    let same_group = self.tabs.split_for_tab(tab_id).map(|group| group.id());
+                    let pointer_member =
+                        tab_bar.tab_ids.iter().zip(&tab_bar.tab_rects).find_map(
+                            |(candidate, rect)| rect.contains(pointer).then_some(*candidate),
+                        );
+                    let pointer_group = tab_bar
+                        .group_rects
+                        .iter()
+                        .find_map(|(group_id, rect)| rect.contains(pointer).then_some(*group_id));
+                    match same_group {
+                        Some(group_id) if pointer_group == Some(group_id) => {
+                            let swap_requested = pointer_member.is_some_and(|candidate| {
+                                candidate != tab_id
+                                    && self.tabs.split_for_tab(candidate).map(|group| group.id())
+                                        == Some(group_id)
+                            });
+                            if swap_requested {
+                                if let Some(group) = self.tabs.split_group(group_id) {
+                                    transitioned_tabs.extend(group.tabs());
+                                }
+                                self.tabs.swap_split_members(group_id)
+                            } else {
+                                false
+                            }
+                        }
+                        Some(_) => {
+                            let second_tab = self
+                                .tabs
+                                .split_for_tab(tab_id)
+                                .map(|group| group.tab(SplitSide::Second));
+                            let extracted = self.tabs.extract_split_member(tab_id, insertion);
+                            if extracted {
+                                // 解除後は両方とも単独表示の第1面になるため、元の第2面だけ
+                                // 新しいScrollArea IDへ中央アンカーを引き継ぐ。
+                                transitioned_tabs.extend(second_tab);
+                            }
+                            extracted
+                        }
+                        None => self.tabs.reorder_single(tab_id, insertion),
+                    }
+                }
+            };
+        } else if let TabDragSource::Tab(tab_id) = drag.source {
+            if outputs.len() == 1 {
+                if let Some(placement) = split_drop_placement(outputs[0].pdf_rect, pointer) {
+                    let collapsed_second_tab = self
+                        .tabs
+                        .split_for_tab(tab_id)
+                        .map(|group| group.tab(SplitSide::Second));
+                    changed = self.tabs.create_split(tab_id, outputs[0].tab_id, placement);
+                    if changed {
+                        // 別セットから第1面を持ち出す場合、残る第2面も単独表示の
+                        // 第1面へ移るためアンカー引継ぎが必要になる。
+                        transitioned_tabs.extend(collapsed_second_tab);
+                        transitioned_tabs.extend([tab_id, outputs[0].tab_id]);
+                    }
+                }
+            } else if let Some(target) = outputs
+                .iter()
+                .find(|output| output.pdf_rect.contains(pointer))
+            {
+                let group_id = self
+                    .tabs
+                    .active_split()
+                    .expect("two visible tabs require an active split")
+                    .id();
+                if let Some(displaced) =
+                    self.tabs
+                        .replace_split_member(group_id, target.side, tab_id)
+                {
+                    changed = true;
+                    transitioned_tabs.extend([tab_id, displaced]);
+                }
+            }
+        }
+        if !changed {
+            return;
+        }
+
+        for tab_id in transitioned_tabs {
+            if let Some(index) = self.tabs.tab_registry_index(tab_id) {
+                self.documents[index].prepare_for_pane_transition();
+            }
+        }
+        self.cancel_all_viewport_interactions();
+        self.sync_pane_viewports();
+        if let Some(index) = self.active_index() {
+            self.activate_document(index, previous, &previously_visible);
+        }
+    }
+
+    // =================================================================
+    // サイドバーとサムネイル表示
+    // =================================================================
     fn sidebar_panel(&mut self, root_ui: &mut egui::Ui) {
         if !self.sidebar_open {
             return;
@@ -4233,6 +4426,9 @@ impl PrototypeApp {
         selected_page
     }
 
+    // =================================================================
+    // 文書ペインとページ表示
+    // =================================================================
     fn central_panel(&mut self, root_ui: &mut egui::Ui, tab_bar: Option<&TabBarOutput>) -> Rect {
         let mut focused_pdf_rect = Rect::NOTHING;
         egui::CentralPanel::default().show(root_ui, |ui| {
@@ -4465,314 +4661,6 @@ impl PrototypeApp {
         match self.documents[index].view.display_mode {
             DisplayMode::Continuous => self.continuous_view(ui, side, index, keyboard),
             DisplayMode::SinglePage => self.single_page_view(ui, side, index, keyboard),
-        }
-    }
-
-    fn apply_tab_bar_actions(&mut self, output: &TabBarOutput) {
-        if let Some(source) = output.drag_started {
-            self.tab_drag = Some(TabDragState { source });
-        }
-        if let Some(tab_id) = output.select
-            && let Some(index) = self.tabs.tab_registry_index(tab_id)
-        {
-            self.select_tab(index);
-        }
-        if let Some(tab_id) = output.close
-            && let Some(index) = self.tabs.tab_registry_index(tab_id)
-        {
-            self.close_tab(index);
-        }
-        let Some(action) = output.menu_action else {
-            return;
-        };
-        let previous = self.active_index();
-        let previously_visible = self.visible_indices();
-        let transition_tabs = match action {
-            SplitMenuAction::Swap(group_id) => self
-                .tabs
-                .split_group(group_id)
-                .map(|group| group.tabs().to_vec())
-                .unwrap_or_default(),
-            SplitMenuAction::Unsplit(group_id) => self
-                .tabs
-                .split_group(group_id)
-                .map(|group| vec![group.tab(SplitSide::Second)])
-                .unwrap_or_default(),
-            SplitMenuAction::SetDirection(_, _) => Vec::new(),
-        };
-        let changed = match action {
-            SplitMenuAction::SetDirection(group_id, direction) => {
-                self.tabs.set_split_direction(group_id, direction)
-            }
-            SplitMenuAction::Swap(group_id) => self.tabs.swap_split_members(group_id),
-            SplitMenuAction::Unsplit(group_id) => self.tabs.unsplit(group_id),
-        };
-        if changed {
-            for tab_id in transition_tabs {
-                if let Some(index) = self.tabs.tab_registry_index(tab_id) {
-                    self.documents[index].prepare_for_pane_transition();
-                }
-            }
-            self.cancel_all_viewport_interactions();
-            self.sync_pane_viewports();
-            if let Some(index) = self.active_index() {
-                self.activate_document(index, previous, &previously_visible);
-            }
-        }
-    }
-
-    fn paint_pdf_drop_feedback(
-        &self,
-        ui: &egui::Ui,
-        tab_bar: Option<&TabBarOutput>,
-        outputs: &[PaneUiOutput],
-    ) {
-        let Some(drag) = self.tab_drag else {
-            return;
-        };
-        let TabDragSource::Tab(dragged_tab) = drag.source else {
-            return;
-        };
-        let Some(pointer) = ui.input(|input| input.pointer.hover_pos()) else {
-            return;
-        };
-        if foreground_layer_blocks_pane_input(ui.ctx().layer_id_at(pointer))
-            || tab_bar.is_some_and(|bar| bar.bar_rect.contains(pointer))
-        {
-            return;
-        }
-        if outputs.len() == 1
-            && outputs[0].tab_id != dragged_tab
-            && let Some(placement) = split_drop_placement(outputs[0].pdf_rect, pointer)
-        {
-            let highlight = split_drop_highlight(outputs[0].pdf_rect, placement);
-            ui.painter().rect_filled(
-                highlight,
-                4.0,
-                ui.visuals().selection.bg_fill.gamma_multiply(0.35),
-            );
-        } else if outputs.len() == 2
-            && let Some(target) = outputs
-                .iter()
-                .find(|output| output.tab_id != dragged_tab && output.pdf_rect.contains(pointer))
-        {
-            ui.painter().rect_filled(
-                target.pdf_rect,
-                4.0,
-                ui.visuals().selection.bg_fill.gamma_multiply(0.25),
-            );
-        }
-    }
-
-    fn finish_tab_drag(
-        &mut self,
-        ui: &egui::Ui,
-        tab_bar: Option<&TabBarOutput>,
-        outputs: &[PaneUiOutput],
-    ) {
-        let Some(tab_bar) = tab_bar else {
-            return;
-        };
-        if !tab_bar.drag_released {
-            return;
-        }
-        let Some(drag) = self.tab_drag.take() else {
-            return;
-        };
-        let Some(pointer) = ui.input(|input| input.pointer.hover_pos()) else {
-            return;
-        };
-        if foreground_layer_blocks_pane_input(ui.ctx().layer_id_at(pointer)) {
-            return;
-        }
-        let previous = self.active_index();
-        let previously_visible = self.visible_indices();
-        let mut changed = false;
-        let mut transitioned_tabs = Vec::new();
-        if tab_bar.bar_rect.contains(pointer) {
-            let insertion = tab_insertion_index(&tab_bar.entry_rects, pointer.x);
-            changed = match drag.source {
-                TabDragSource::Group(group_id) => self.tabs.reorder_split(group_id, insertion),
-                TabDragSource::Tab(tab_id) => {
-                    let same_group = self.tabs.split_for_tab(tab_id).map(|group| group.id());
-                    let pointer_member =
-                        tab_bar.tab_ids.iter().zip(&tab_bar.tab_rects).find_map(
-                            |(candidate, rect)| rect.contains(pointer).then_some(*candidate),
-                        );
-                    let pointer_group = tab_bar
-                        .group_rects
-                        .iter()
-                        .find_map(|(group_id, rect)| rect.contains(pointer).then_some(*group_id));
-                    match same_group {
-                        Some(group_id) if pointer_group == Some(group_id) => {
-                            let swap_requested = pointer_member.is_some_and(|candidate| {
-                                candidate != tab_id
-                                    && self.tabs.split_for_tab(candidate).map(|group| group.id())
-                                        == Some(group_id)
-                            });
-                            if swap_requested {
-                                if let Some(group) = self.tabs.split_group(group_id) {
-                                    transitioned_tabs.extend(group.tabs());
-                                }
-                                self.tabs.swap_split_members(group_id)
-                            } else {
-                                false
-                            }
-                        }
-                        Some(_) => {
-                            let second_tab = self
-                                .tabs
-                                .split_for_tab(tab_id)
-                                .map(|group| group.tab(SplitSide::Second));
-                            let extracted = self.tabs.extract_split_member(tab_id, insertion);
-                            if extracted {
-                                // 解除後は両方とも単独表示の第1面になるため、元の第2面だけ
-                                // 新しいScrollArea IDへ中央アンカーを引き継ぐ。
-                                transitioned_tabs.extend(second_tab);
-                            }
-                            extracted
-                        }
-                        None => self.tabs.reorder_single(tab_id, insertion),
-                    }
-                }
-            };
-        } else if let TabDragSource::Tab(tab_id) = drag.source {
-            if outputs.len() == 1 {
-                if let Some(placement) = split_drop_placement(outputs[0].pdf_rect, pointer) {
-                    let collapsed_second_tab = self
-                        .tabs
-                        .split_for_tab(tab_id)
-                        .map(|group| group.tab(SplitSide::Second));
-                    changed = self.tabs.create_split(tab_id, outputs[0].tab_id, placement);
-                    if changed {
-                        // 別セットから第1面を持ち出す場合、残る第2面も単独表示の
-                        // 第1面へ移るためアンカー引継ぎが必要になる。
-                        transitioned_tabs.extend(collapsed_second_tab);
-                        transitioned_tabs.extend([tab_id, outputs[0].tab_id]);
-                    }
-                }
-            } else if let Some(target) = outputs
-                .iter()
-                .find(|output| output.pdf_rect.contains(pointer))
-            {
-                let group_id = self
-                    .tabs
-                    .active_split()
-                    .expect("two visible tabs require an active split")
-                    .id();
-                if let Some(displaced) =
-                    self.tabs
-                        .replace_split_member(group_id, target.side, tab_id)
-                {
-                    changed = true;
-                    transitioned_tabs.extend([tab_id, displaced]);
-                }
-            }
-        }
-        if !changed {
-            return;
-        }
-
-        for tab_id in transitioned_tabs {
-            if let Some(index) = self.tabs.tab_registry_index(tab_id) {
-                self.documents[index].prepare_for_pane_transition();
-            }
-        }
-        self.cancel_all_viewport_interactions();
-        self.sync_pane_viewports();
-        if let Some(index) = self.active_index() {
-            self.activate_document(index, previous, &previously_visible);
-        }
-    }
-
-    fn annotation_candidate_picker(&mut self, context: &egui::Context) {
-        let Some(index) = self.active_index() else {
-            return;
-        };
-        let document_id = self.documents[index].document_id;
-        let revision = self.documents[index]
-            .info
-            .as_ref()
-            .map(|info| info.revision);
-        let Some(picker) = self.annotation_picker.as_ref().filter(|picker| {
-            picker.document_id == document_id && revision == Some(picker.revision)
-        }) else {
-            return;
-        };
-        let picker_revision = picker.revision;
-        let candidates = picker.candidates.clone();
-        let mut open = true;
-        let mut selected = None;
-        egui::Window::new("注釈を選択")
-            .id(Id::new(("annotation-picker", document_id)))
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .show(context, |ui| {
-                ui.label("同じ位置に複数の注釈があります。");
-                for candidate in &candidates {
-                    if show_annotation_candidate_button(ui, candidate, candidate.can_edit).clicked()
-                    {
-                        selected = Some(candidate.id);
-                    }
-                }
-            });
-        if let Some(annotation_id) = selected {
-            self.annotation_picker = None;
-            self.open_annotation_editor(index, picker_revision, annotation_id);
-        } else if !open {
-            self.annotation_picker = None;
-        }
-    }
-
-    fn annotation_editor_overlay(&mut self, context: &egui::Context, bounds: Rect) {
-        let Some(index) = self.active_index() else {
-            return;
-        };
-        let document_id = self.documents[index].document_id;
-        let revision = self.documents[index]
-            .info
-            .as_ref()
-            .map(|info| info.revision);
-        let Some(editor) = self
-            .annotation_editor
-            .as_mut()
-            .filter(|editor| editor.document_id == document_id)
-        else {
-            return;
-        };
-        editor.stale = revision != Some(editor.revision);
-        if editor.stale {
-            // revision に束縛された xref は、別の編集や保存/再オープン後に更新してはならない。
-            // 表示中のバッファは明示的に破棄できる。
-            editor.notice = Some(
-                "PDFが変更されたため、この編集内容は保存できません。変更を破棄してください。"
-                    .to_owned(),
-            );
-        }
-        let editing_enabled = !self.documents[index].reload_in_flight;
-        let action = show_annotation_editor(
-            context,
-            bounds,
-            editor,
-            &mut self.recent_annotation_colors,
-            editing_enabled,
-        );
-        match action {
-            Some(AnnotationEditorAction::Close | AnnotationEditorAction::Discard) => {
-                self.annotation_editor = None;
-            }
-            Some(AnnotationEditorAction::Save) => {
-                self.request_annotation_update(index);
-            }
-            Some(AnnotationEditorAction::Delete) => {
-                let editor = self
-                    .annotation_editor
-                    .as_ref()
-                    .expect("delete action requires an open editor");
-                self.request_annotation_delete(index, editor.revision, editor.annotation_id);
-            }
-            None => {}
         }
     }
 
@@ -5405,23 +5293,217 @@ impl PrototypeApp {
         }
     }
 
-    fn activate_page_link(&mut self, index: usize, target: PageLinkTarget) {
-        match target {
-            PageLinkTarget::InternalPage { page_index } => {
-                self.documents[index].jump_to_page(page_index);
-            }
-            PageLinkTarget::ExternalUrl(url) => {
-                #[cfg(not(test))]
-                let result = crate::platform::open_external_url(&url);
-                #[cfg(test)]
-                let result = (self.external_url_opener)(&url);
-                if let Err(error) = result {
-                    self.error = Some(format!(
-                        "リンクを既定のブラウザーで開けませんでした。詳細: {error}"
-                    ));
-                }
+    // =================================================================
+    // キャッシュからのタイル・サムネイルの除去
+    // =================================================================
+    fn remove_evicted_gpu_tiles(&mut self, evicted: Vec<(TileCacheKey, ())>) {
+        for (key, ()) in evicted {
+            if let Some(document) = self
+                .documents
+                .iter_mut()
+                .find(|document| document.document_id == key.document_id)
+            {
+                document.tiles.remove(&key);
             }
         }
+    }
+
+    fn remove_evicted_thumbnails(&mut self, evicted: Vec<(ThumbnailCacheKey, ())>) {
+        for (key, ()) in evicted {
+            if let Some(document) = self
+                .documents
+                .iter_mut()
+                .find(|document| document.document_id == key.document_id)
+            {
+                document.thumbnails.remove(&key);
+            }
+        }
+    }
+
+    // =================================================================
+    // 再描画の間隔と処理待ちの判定
+    // =================================================================
+    fn request_repaint_after(&self, context: &egui::Context) {
+        let mut delay = repaint_delay(self.has_active_work(), self.has_external_wait());
+        let now = Instant::now();
+        let visible_indices = self.visible_indices();
+        if let Some(deadline) =
+            earliest_visible_fit_render_deadline(&self.documents, &visible_indices)
+        {
+            delay = delay.min(deadline.saturating_duration_since(now));
+        }
+        context.request_repaint_after(delay);
+    }
+
+    fn has_active_work(&self) -> bool {
+        self.ctrl_line_zoom_correction_active
+            || self.session_restore_progress.is_some()
+            || self.tab_drag.is_some()
+            || self
+                .annotation_editor
+                .as_ref()
+                .is_some_and(|editor| editor.mutation_in_flight)
+            || self.viewports.values().any(|viewport| {
+                viewport.primary_interaction_in_progress() || viewport.blank_pan_in_progress()
+            })
+            || self.documents.iter().any(DocumentTab::has_active_work)
+    }
+
+    fn has_external_wait(&self) -> bool {
+        self.documents
+            .iter()
+            .any(|document| document.external_candidate.is_some() || document.rename_scan_in_flight)
+    }
+
+    // =================================================================
+    // メモリと描画状態の診断
+    // =================================================================
+    #[cfg(debug_assertions)]
+    fn collect_diagnostics_snapshot(
+        &self,
+        resident_memory_bytes: Option<usize>,
+    ) -> diagnostics::DiagnosticsSnapshot {
+        let visible_indices = self.visible_indices();
+        let active_index = self.active_index();
+        let documents = self
+            .documents
+            .iter()
+            .enumerate()
+            .map(|(index, document)| {
+                let containers = diagnostics::ContainerCounts {
+                    tiles: document.tiles.len(),
+                    pending_tiles: document.pending_tiles.len(),
+                    wanted_tiles: document.wanted_tiles.len(),
+                    visible_tiles: document.visible_tiles.len(),
+                    thumbnails: document.thumbnails.len(),
+                    pending_thumbnails: document.pending_thumbnails.len(),
+                    text_snapshots: document.text_snapshots.len(),
+                    pending_text_snapshots: document.pending_text_snapshots.len(),
+                    annotation_pages: document.annotation_pages.len(),
+                    pending_annotation_pages: document.pending_annotation_pages.len(),
+                    highlight_index_pages: document.highlight_index.pages.len(),
+                    highlight_index_items: document
+                        .highlight_index
+                        .pages
+                        .values()
+                        .map(Vec::len)
+                        .sum(),
+                    search_pages: document.search.pages().len(),
+                    search_matches: document.search.match_count(),
+                };
+                let worker = document
+                    .service
+                    .as_ref()
+                    .map(DocumentService::diagnostics_snapshot)
+                    .unwrap_or_default();
+                diagnostics::DocumentDiagnosticsSnapshot {
+                    document_id: document.document_id,
+                    state: match document.state {
+                        DocumentState::Opening => "opening",
+                        DocumentState::ReadyClean => "ready_clean",
+                        DocumentState::ReadyDirty => "ready_dirty",
+                        DocumentState::Saving => "saving",
+                        DocumentState::Suspended => "suspended",
+                        DocumentState::Error => "error",
+                    },
+                    active: active_index == Some(index),
+                    visible: visible_indices.contains(&index),
+                    containers,
+                    worker,
+                }
+            })
+            .collect();
+        diagnostics::DiagnosticsSnapshot::from_documents(
+            // memory-stats の physical_mem は Linux/macOS では RSS、Windows では Working Set
+            // に対応するため、値の意味を変換せずそのまま記録する。
+            resident_memory_bytes,
+            diagnostics::LruSnapshot {
+                count: self.gpu_lru.len(),
+                current_weight_bytes: self.gpu_lru.current_bytes(),
+                budget_bytes: self.gpu_lru.budget(),
+            },
+            diagnostics::LruSnapshot {
+                count: self.thumbnail_lru.len(),
+                current_weight_bytes: self.thumbnail_lru.current_bytes(),
+                budget_bytes: self.thumbnail_lru.budget(),
+            },
+            visible_indices.len(),
+            active_index.and_then(|index| {
+                self.documents
+                    .get(index)
+                    .map(|document| document.document_id)
+            }),
+            documents,
+        )
+    }
+
+    #[cfg(debug_assertions)]
+    fn sample_diagnostics(&mut self) {
+        let now = Instant::now();
+        let phase = self.diagnostics.phase();
+        if matches!(
+            phase,
+            diagnostics::DiagnosticsPhase::Startup | diagnostics::DiagnosticsPhase::DisplayPending
+        ) {
+            let visible_indices = self.visible_indices();
+            let readiness = visible_indices
+                .into_iter()
+                .filter_map(|index| self.documents.get(index))
+                .map(|document| {
+                    let unavailable = matches!(
+                        document.state,
+                        DocumentState::Error | DocumentState::Suspended
+                    ) || document
+                        .info
+                        .as_ref()
+                        .is_some_and(|info| info.page_bounds.is_empty());
+                    let has_visible_request = !document.visible_tiles.is_empty();
+                    let has_pending_visible_request = document
+                        .visible_tiles
+                        .iter()
+                        .any(|key| document.pending_tiles.contains_key(key));
+                    let has_visible_result = !document.visible_tiles.is_empty()
+                        && document
+                            .visible_tiles
+                            .iter()
+                            .all(|key| document.tiles.contains_key(key));
+                    diagnostics::DisplayReadiness {
+                        unavailable,
+                        render: document.initial_display_render,
+                        has_visible_request,
+                        has_pending_visible_request,
+                        has_visible_result,
+                    }
+                })
+                .collect::<Vec<_>>();
+            let allow_empty =
+                phase == diagnostics::DiagnosticsPhase::DisplayPending && self.documents.is_empty();
+            if diagnostics::display_is_stable(&readiness) {
+                // UI 側の既存 visible tile 要求と結果を境界に使い、イベント処理中へ同期書き込みを
+                // 挟まず、restore完了と表示到達点を別イベントとして記録する。
+                self.diagnostics.display_stable(now);
+            } else if diagnostics::display_is_unavailable(&readiness, allow_empty) {
+                // 描画失敗や表示不能文書は表示安定とは区別するが、診断の観測自体は継続する。
+                self.diagnostics.display_unavailable(now);
+            }
+        }
+        if self.diagnostics.sample_due(now) {
+            let resident_memory_bytes =
+                memory_stats::memory_stats().map(|memory| memory.physical_mem);
+            let snapshot = self.collect_diagnostics_snapshot(resident_memory_bytes);
+            self.diagnostics.sample(now, &snapshot);
+        }
+        if let Some(error) = self.diagnostics.take_error() {
+            self.report_diagnostics_error(error);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn report_diagnostics_error(&mut self, error: String) {
+        self.error = Some(match self.error.take() {
+            Some(existing) => format!("{existing}\n{error}"),
+            None => error,
+        });
     }
 }
 
@@ -5452,6 +5534,9 @@ impl SessionRestoreProgress {
 }
 
 impl DocumentTab {
+    // =================================================================
+    // 文書タブの初期化
+    // =================================================================
     #[cfg(test)]
     fn new(
         document_id: u64,
@@ -5544,82 +5629,13 @@ impl DocumentTab {
         }
     }
 
+    // =================================================================
+    // ワーカーとの通信と文書のサスペンド
+    // =================================================================
     fn send(&self, command: DocumentCommand) -> bool {
         self.service
             .as_ref()
             .is_some_and(|service| service.send(command))
-    }
-
-    fn request_outline(&mut self) -> bool {
-        if self.outline_requested {
-            return false;
-        }
-        if self.send(DocumentCommand::LoadOutline) {
-            self.outline_requested = true;
-            self.outline_in_flight = true;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn outline_request_completed(&mut self) {
-        self.outline_in_flight = false;
-    }
-
-    fn outline_request_failed(&mut self) {
-        self.outline_in_flight = false;
-    }
-
-    fn cancel_outline_request(&mut self) {
-        if self.outline_in_flight {
-            self.outline_requested = false;
-        }
-        self.outline_in_flight = false;
-    }
-
-    fn invalidate_outline_request(&mut self) {
-        self.outline = None;
-        self.outline_requested = false;
-        self.outline_in_flight = false;
-    }
-
-    fn has_active_selection_request(&self) -> bool {
-        !self.selection_requests_in_flight.is_empty()
-    }
-
-    fn selection_request_completed(&mut self, generation: u64) {
-        if let Some(position) = self
-            .selection_requests_in_flight
-            .iter()
-            .position(|request| *request == generation)
-        {
-            self.selection_requests_in_flight.remove(position);
-        } else if let Some(position) = self
-            .invalidated_selection_requests
-            .iter()
-            .position(|request| *request == generation)
-        {
-            self.invalidated_selection_requests.remove(position);
-        }
-    }
-
-    fn selection_request_failed(&mut self) {
-        // Failed("selection") は generation を持たないため、先に無効化済み要求を消費する。
-        // 現行要求は FIFO で保ち、複数要求の古い失敗が新しい要求を解除しないようにする。
-        if self.invalidated_selection_requests.pop_front().is_none() {
-            self.selection_requests_in_flight.pop_front();
-        }
-    }
-
-    fn invalidate_selection_requests(&mut self) {
-        self.invalidated_selection_requests
-            .append(&mut self.selection_requests_in_flight);
-    }
-
-    fn clear_selection_tracking(&mut self) {
-        self.selection_requests_in_flight.clear();
-        self.invalidated_selection_requests.clear();
     }
 
     fn has_active_work(&self) -> bool {
@@ -5646,31 +5662,6 @@ impl DocumentTab {
             || self.print_in_flight
             || self.reload_in_flight
             || self.pending_rebind_path.is_some()
-    }
-
-    fn cancel_render(&self, request: &TileRequest) {
-        if let Some(service) = &self.service {
-            service.cancel_render(request);
-        }
-    }
-
-    fn cancel_text_snapshot(&self, key: TextSnapshotKey) {
-        if let Some(service) = &self.service {
-            service.cancel_text_snapshot(&TextSnapshotRequest {
-                page_index: key.page_index,
-                expected_revision: key.revision,
-            });
-        }
-    }
-
-    fn is_saving(&self) -> bool {
-        document_save_blocks_close(self.save_in_flight)
-            || !matches!(self.save_as, SaveAsState::Idle)
-            || self.pending_rebind_path.is_some()
-    }
-
-    fn is_printing(&self) -> bool {
-        self.print_in_flight
     }
 
     fn mark_worker_disconnected(&mut self) {
@@ -5754,66 +5745,62 @@ impl DocumentTab {
         self.reconnect_highlight_index();
     }
 
-    fn set_zoom(&mut self, zoom: f32, mode: ZoomMode) {
-        self.fit_render_deadline = None;
-        let scale_changed = self.view.zoom.to_bits() != zoom.to_bits();
-        if !scale_changed {
-            self.view.zoom_mode = mode;
-            return;
-        }
-        match self.view.display_mode {
-            DisplayMode::Continuous => self.view.restore_anchor = self.view.center_anchor,
-            DisplayMode::SinglePage => {
-                self.view.restore_single_anchor = self.view.single_center_anchor
-            }
-        }
-        self.view.zoom = zoom;
-        self.view.zoom_mode = mode;
-        #[cfg(debug_assertions)]
-        let canceled_requests = self.invalidate_rendering();
-        #[cfg(not(debug_assertions))]
+    // =================================================================
+    // 保存・印刷・未保存の編集状態
+    // =================================================================
+    fn is_saving(&self) -> bool {
+        document_save_blocks_close(self.save_in_flight)
+            || !matches!(self.save_as, SaveAsState::Idle)
+            || self.pending_rebind_path.is_some()
+    }
+
+    fn is_printing(&self) -> bool {
+        self.print_in_flight
+    }
+
+    fn has_unsaved_changes(&self) -> bool {
+        self.state == DocumentState::ReadyDirty
+            || self.state == DocumentState::Saving
+            || self.pending_edits > 0
+            || !self.edit_history.is_empty()
+            || self.info.as_ref().is_some_and(|info| info.dirty)
+    }
+
+    // =================================================================
+    // 外部変更後の文書の再読み込み
+    // =================================================================
+    fn prepare_for_external_reload(&mut self, page_count: usize) {
+        self.external_candidate = None;
+        self.external_conflict = None;
+        self.reload_in_flight = false;
+        self.discard_reload_in_flight = false;
+        self.failed_external_version = None;
+        self.external_resume_in_flight = false;
+        self.invalidate_outline_request();
+        self.clear_selection();
+        let generation = self.search.reset(false);
+        self.view.clamp_to_page_count(page_count);
+        self.page_input = (self.view.current_page + 1).to_string();
+        let _queued = self.send(DocumentCommand::SetSearchGeneration(generation));
+    }
+
+    fn prepare_for_external_open(
+        &mut self,
+        revision: u64,
+        page_count: usize,
+    ) -> Vec<ThumbnailCacheKey> {
+        self.prepare_for_external_reload(page_count);
         self.invalidate_rendering();
-        #[cfg(debug_assertions)]
-        self.render_performance
-            .begin_zoom(zoom, canceled_requests, Instant::now());
+        self.invalidate_text_snapshots();
+        self.invalidate_annotation_pages();
+        self.reset_highlight_index(revision, page_count);
+        self.external_resume_in_flight = false;
+        self.invalidate_thumbnails()
     }
 
-    fn defer_fit_render(&mut self, zoom: f32, mode: ZoomMode, now: Instant) {
-        debug_assert!(matches!(mode, ZoomMode::FitWidth | ZoomMode::FitPage));
-        match self.view.display_mode {
-            DisplayMode::Continuous => self.view.restore_anchor = self.view.center_anchor,
-            DisplayMode::SinglePage => {
-                self.view.restore_single_anchor = self.view.single_center_anchor
-            }
-        }
-        self.view.zoom = zoom;
-        self.view.zoom_mode = mode;
-        // generation は確定した最後のtargetだけを区別する。ここで要求対象を空にして
-        // 既に走っている中間倍率の結果を texture/LRU へ受け入れない。
-        self.cancel_rendering_requests();
-        self.fit_render_deadline = Some(now + FIT_RENDER_DEBOUNCE_DELAY);
-    }
-
-    fn commit_deferred_fit_render(&mut self, now: Instant) -> bool {
-        let Some(deadline) = self.fit_render_deadline else {
-            return false;
-        };
-        if now < deadline {
-            return false;
-        }
-        self.fit_render_deadline = None;
-        self.invalidate_rendering();
-        true
-    }
-
-    fn fit_render_is_debounced(&self) -> bool {
-        self.fit_render_deadline.is_some()
-    }
-
-    fn fit_render_deadline(&self) -> Option<Instant> {
-        self.fit_render_deadline
-    }
-
+    // =================================================================
+    // 表示モードとページ移動
+    // =================================================================
     fn set_display_mode(&mut self, mode: DisplayMode) {
         if self.view.switch_display_mode(mode) {
             if mode == DisplayMode::SinglePage {
@@ -5900,278 +5887,72 @@ impl DocumentTab {
         true
     }
 
-    fn request_thumbnail(&mut self, page_index: usize, key: ThumbnailCacheKey) {
-        if self.thumbnails.contains_key(&key)
-            || self.pending_thumbnails.contains(&key)
-            || self.failed_thumbnails.contains(&key)
-        {
-            return;
-        }
-        let request = ThumbnailRequest {
-            page_index,
-            max_pixel_width: key.max_pixel_width,
-            max_pixel_height: key.max_pixel_height,
-            generation: self.thumbnail_generation,
-            expected_revision: key.revision,
-        };
-        if self.send(DocumentCommand::LoadThumbnail(request)) {
-            self.pending_thumbnails.insert(key);
-        }
-    }
-
-    fn has_unsaved_changes(&self) -> bool {
-        self.state == DocumentState::ReadyDirty
-            || self.state == DocumentState::Saving
-            || self.pending_edits > 0
-            || !self.edit_history.is_empty()
-            || self.info.as_ref().is_some_and(|info| info.dirty)
-    }
-
-    fn invalidate_thumbnails(&mut self) -> Vec<ThumbnailCacheKey> {
-        self.thumbnail_generation = self.thumbnail_generation.wrapping_add(1);
-        self.pending_thumbnails.clear();
-        self.failed_thumbnails.clear();
-        let keys = self.thumbnails.keys().copied().collect();
-        self.thumbnails.clear();
-        keys
-    }
-
-    fn invalidate_rendering(&mut self) -> usize {
+    // =================================================================
+    // ズームとフィット描画の遅延
+    // =================================================================
+    fn set_zoom(&mut self, zoom: f32, mode: ZoomMode) {
         self.fit_render_deadline = None;
-        self.view.generation = self.view.generation.wrapping_add(1);
+        let scale_changed = self.view.zoom.to_bits() != zoom.to_bits();
+        if !scale_changed {
+            self.view.zoom_mode = mode;
+            return;
+        }
+        match self.view.display_mode {
+            DisplayMode::Continuous => self.view.restore_anchor = self.view.center_anchor,
+            DisplayMode::SinglePage => {
+                self.view.restore_single_anchor = self.view.single_center_anchor
+            }
+        }
+        self.view.zoom = zoom;
+        self.view.zoom_mode = mode;
         #[cfg(debug_assertions)]
-        {
-            self.initial_display_render = diagnostics::DisplayRenderState::Pending;
-        }
-        self.cancel_rendering_requests()
-    }
-
-    fn cancel_rendering_requests(&mut self) -> usize {
-        let pending = self
-            .pending_tiles
-            .drain()
-            .map(|(_, request)| request)
-            .collect::<Vec<_>>();
-        let canceled_count = pending.len();
-        for request in pending {
-            self.cancel_render(&request);
-        }
-        self.wanted_tiles.clear();
-        self.visible_tiles.clear();
-        canceled_count
-    }
-
-    fn invalidate_text_snapshots(&mut self) {
-        self.text_snapshots.clear();
-        let pending = self.pending_text_snapshots.drain().collect::<Vec<_>>();
-        for key in pending {
-            self.cancel_text_snapshot(key);
-        }
-        self.failed_text_snapshots.clear();
-        self.wanted_text_snapshots.clear();
-    }
-
-    fn invalidate_annotation_pages(&mut self) {
-        self.annotation_pages.clear();
-        self.pending_annotation_pages.clear();
-        self.failed_annotation_pages.clear();
-        self.wanted_annotation_pages.clear();
-    }
-
-    fn prepare_for_external_reload(&mut self, page_count: usize) {
-        self.external_candidate = None;
-        self.external_conflict = None;
-        self.reload_in_flight = false;
-        self.discard_reload_in_flight = false;
-        self.failed_external_version = None;
-        self.external_resume_in_flight = false;
-        self.invalidate_outline_request();
-        self.clear_selection();
-        let generation = self.search.reset(false);
-        self.view.clamp_to_page_count(page_count);
-        self.page_input = (self.view.current_page + 1).to_string();
-        let _queued = self.send(DocumentCommand::SetSearchGeneration(generation));
-    }
-
-    fn prepare_for_external_open(
-        &mut self,
-        revision: u64,
-        page_count: usize,
-    ) -> Vec<ThumbnailCacheKey> {
-        self.prepare_for_external_reload(page_count);
+        let canceled_requests = self.invalidate_rendering();
+        #[cfg(not(debug_assertions))]
         self.invalidate_rendering();
-        self.invalidate_text_snapshots();
-        self.invalidate_annotation_pages();
-        self.reset_highlight_index(revision, page_count);
-        self.external_resume_in_flight = false;
-        self.invalidate_thumbnails()
+        #[cfg(debug_assertions)]
+        self.render_performance
+            .begin_zoom(zoom, canceled_requests, Instant::now());
     }
 
-    /// サイドバーが初めて表示された後に、そのタブの Highlight スキャンを開始する。
-    fn start_highlight_index(&mut self) {
-        if !self.highlight_index.started {
-            let Some(info) = &self.info else {
-                return;
-            };
-            self.highlight_index
-                .initialize(info.revision, info.page_bounds.len());
-            if !self.send(DocumentCommand::SetHighlightIndexGeneration(
-                self.highlight_index.generation,
-            )) {
-                self.highlight_index.error =
-                    Some("ハイライト一覧の読み込みを開始できませんでした。".to_owned());
-                return;
+    fn defer_fit_render(&mut self, zoom: f32, mode: ZoomMode, now: Instant) {
+        debug_assert!(matches!(mode, ZoomMode::FitWidth | ZoomMode::FitPage));
+        match self.view.display_mode {
+            DisplayMode::Continuous => self.view.restore_anchor = self.view.center_anchor,
+            DisplayMode::SinglePage => {
+                self.view.restore_single_anchor = self.view.single_center_anchor
             }
         }
-        self.queue_next_highlight_index_batch();
+        self.view.zoom = zoom;
+        self.view.zoom_mode = mode;
+        // generation は確定した最後のtargetだけを区別する。ここで要求対象を空にして
+        // 既に走っている中間倍率の結果を texture/LRU へ受け入れない。
+        self.cancel_rendering_requests();
+        self.fit_render_deadline = Some(now + FIT_RENDER_DEBOUNCE_DELAY);
     }
 
-    /// xref が変化した可能性があるとき、古いバッチをすべて取り消してインデックスを再構築する。
-    fn reset_highlight_index(&mut self, revision: u64, total_pages: usize) {
-        let Some(generation) = self.highlight_index.reset(revision, total_pages) else {
-            return;
+    fn commit_deferred_fit_render(&mut self, now: Instant) -> bool {
+        let Some(deadline) = self.fit_render_deadline else {
+            return false;
         };
-        let _queued = self.send(DocumentCommand::SetHighlightIndexGeneration(generation));
-        self.queue_next_highlight_index_batch();
-    }
-
-    /// 同じ文書の完了済みページを保持しつつ、編集された 1 ページを更新する。
-    fn refresh_highlight_index_page(
-        &mut self,
-        page_index: usize,
-        revision: u64,
-        total_pages: usize,
-    ) {
-        let Some(generation) = self
-            .highlight_index
-            .refresh(page_index, revision, total_pages)
-        else {
-            return;
-        };
-        let _queued = self.send(DocumentCommand::SetHighlightIndexGeneration(generation));
-        self.queue_next_highlight_index_batch();
-    }
-
-    fn cancel_highlight_index_work(&mut self) {
-        let Some(generation) = self.highlight_index.cancel() else {
-            return;
-        };
-        let _queued = self.send(DocumentCommand::SetHighlightIndexGeneration(generation));
-    }
-
-    fn reconnect_highlight_index(&mut self) {
-        if !self.highlight_index.started {
-            return;
+        if now < deadline {
+            return false;
         }
-        if !self.send(DocumentCommand::SetHighlightIndexGeneration(
-            self.highlight_index.generation,
-        )) {
-            self.highlight_index.error =
-                Some("ハイライト一覧の読み込みを再開できませんでした。".to_owned());
-            return;
-        }
-        self.highlight_index.error = None;
-        self.queue_next_highlight_index_batch();
+        self.fit_render_deadline = None;
+        self.invalidate_rendering();
+        true
     }
 
-    fn queue_next_highlight_index_batch(&mut self) {
-        let Some(request) = next_highlight_index_request(&self.highlight_index) else {
-            return;
-        };
-
-        if self.send(DocumentCommand::LoadHighlightIndexBatch(request)) {
-            self.highlight_index.in_flight = Some(request);
-        } else {
-            self.highlight_index.refresh_page = None;
-            self.highlight_index.error = Some("ハイライト一覧を読み込めませんでした。".to_owned());
-        }
+    fn fit_render_is_debounced(&self) -> bool {
+        self.fit_render_deadline.is_some()
     }
 
-    fn receive_highlight_index_batch(&mut self, batch: HighlightIndexBatch) {
-        if !apply_highlight_index_batch(&mut self.highlight_index, batch) {
-            return;
-        }
-        self.queue_next_highlight_index_batch();
+    fn fit_render_deadline(&self) -> Option<Instant> {
+        self.fit_render_deadline
     }
 
-    fn prepare_text_snapshots(&mut self, page_indices: impl Iterator<Item = usize>, revision: u64) {
-        let wanted = page_indices
-            .map(|page_index| TextSnapshotKey {
-                page_index,
-                revision,
-            })
-            .collect::<HashSet<_>>();
-        let canceled = self
-            .pending_text_snapshots
-            .iter()
-            .filter(|key| !wanted.contains(key))
-            .copied()
-            .collect::<Vec<_>>();
-        for key in canceled {
-            self.pending_text_snapshots.remove(&key);
-            self.cancel_text_snapshot(key);
-        }
-        self.text_snapshots.retain(|key, _| wanted.contains(key));
-        retain_visible_text_failures(&mut self.failed_text_snapshots, &mut self.error, &wanted);
-        self.wanted_text_snapshots = wanted;
-
-        let requests = self
-            .wanted_text_snapshots
-            .iter()
-            .filter(|key| {
-                !self.text_snapshots.contains_key(key)
-                    && !self.pending_text_snapshots.contains(key)
-                    && !self.failed_text_snapshots.contains(key)
-            })
-            .copied()
-            .collect::<Vec<_>>();
-        for key in requests {
-            let request = TextSnapshotRequest {
-                page_index: key.page_index,
-                expected_revision: key.revision,
-            };
-            if self.send(DocumentCommand::LoadTextSnapshot(request)) {
-                self.pending_text_snapshots.insert(key);
-            }
-        }
-    }
-
-    fn prepare_annotation_pages(
-        &mut self,
-        page_indices: impl Iterator<Item = usize>,
-        revision: u64,
-    ) {
-        let wanted = page_indices
-            .map(|page_index| AnnotationPageRequest {
-                page_index,
-                expected_revision: revision,
-            })
-            .collect::<HashSet<_>>();
-        self.annotation_pages
-            .retain(|request, _| wanted.contains(request));
-        self.failed_annotation_pages
-            .retain(|request| wanted.contains(request));
-        self.wanted_annotation_pages = wanted;
-
-        // 表示中に失敗したページは要求対象集合から離れて再び入るまでブロックする。
-        // 保留中の古いページは revision 確認でワーカー応答を拒否するため無害である。
-        let requests = self
-            .wanted_annotation_pages
-            .iter()
-            .filter(|request| {
-                !self.annotation_pages.contains_key(request)
-                    && !self.pending_annotation_pages.contains(request)
-                    && !self.failed_annotation_pages.contains(request)
-            })
-            .copied()
-            .collect::<Vec<_>>();
-        for request in requests {
-            if self.send(DocumentCommand::LoadAnnotations(request)) {
-                self.pending_annotation_pages.insert(request);
-            }
-        }
-    }
-
+    // =================================================================
+    // ページタイルの要求・取り消し・表示結果の保持
+    // =================================================================
     fn prepare_tiles(&mut self, requests: Vec<TileRequest>) {
         let wanted_tiles = requests
             .iter()
@@ -6257,6 +6038,135 @@ impl DocumentTab {
         }
     }
 
+    fn invalidate_rendering(&mut self) -> usize {
+        self.fit_render_deadline = None;
+        self.view.generation = self.view.generation.wrapping_add(1);
+        #[cfg(debug_assertions)]
+        {
+            self.initial_display_render = diagnostics::DisplayRenderState::Pending;
+        }
+        self.cancel_rendering_requests()
+    }
+
+    fn cancel_rendering_requests(&mut self) -> usize {
+        let pending = self
+            .pending_tiles
+            .drain()
+            .map(|(_, request)| request)
+            .collect::<Vec<_>>();
+        let canceled_count = pending.len();
+        for request in pending {
+            self.cancel_render(&request);
+        }
+        self.wanted_tiles.clear();
+        self.visible_tiles.clear();
+        canceled_count
+    }
+
+    fn cancel_render(&self, request: &TileRequest) {
+        if let Some(service) = &self.service {
+            service.cancel_render(request);
+        }
+    }
+
+    // =================================================================
+    // サムネイルの要求と無効化
+    // =================================================================
+    fn request_thumbnail(&mut self, page_index: usize, key: ThumbnailCacheKey) {
+        if self.thumbnails.contains_key(&key)
+            || self.pending_thumbnails.contains(&key)
+            || self.failed_thumbnails.contains(&key)
+        {
+            return;
+        }
+        let request = ThumbnailRequest {
+            page_index,
+            max_pixel_width: key.max_pixel_width,
+            max_pixel_height: key.max_pixel_height,
+            generation: self.thumbnail_generation,
+            expected_revision: key.revision,
+        };
+        if self.send(DocumentCommand::LoadThumbnail(request)) {
+            self.pending_thumbnails.insert(key);
+        }
+    }
+
+    fn invalidate_thumbnails(&mut self) -> Vec<ThumbnailCacheKey> {
+        self.thumbnail_generation = self.thumbnail_generation.wrapping_add(1);
+        self.pending_thumbnails.clear();
+        self.failed_thumbnails.clear();
+        let keys = self.thumbnails.keys().copied().collect();
+        self.thumbnails.clear();
+        keys
+    }
+
+    // =================================================================
+    // テキストスナップショットの要求と無効化
+    // =================================================================
+    fn prepare_text_snapshots(&mut self, page_indices: impl Iterator<Item = usize>, revision: u64) {
+        let wanted = page_indices
+            .map(|page_index| TextSnapshotKey {
+                page_index,
+                revision,
+            })
+            .collect::<HashSet<_>>();
+        let canceled = self
+            .pending_text_snapshots
+            .iter()
+            .filter(|key| !wanted.contains(key))
+            .copied()
+            .collect::<Vec<_>>();
+        for key in canceled {
+            self.pending_text_snapshots.remove(&key);
+            self.cancel_text_snapshot(key);
+        }
+        self.text_snapshots.retain(|key, _| wanted.contains(key));
+        retain_visible_text_failures(&mut self.failed_text_snapshots, &mut self.error, &wanted);
+        self.wanted_text_snapshots = wanted;
+
+        let requests = self
+            .wanted_text_snapshots
+            .iter()
+            .filter(|key| {
+                !self.text_snapshots.contains_key(key)
+                    && !self.pending_text_snapshots.contains(key)
+                    && !self.failed_text_snapshots.contains(key)
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        for key in requests {
+            let request = TextSnapshotRequest {
+                page_index: key.page_index,
+                expected_revision: key.revision,
+            };
+            if self.send(DocumentCommand::LoadTextSnapshot(request)) {
+                self.pending_text_snapshots.insert(key);
+            }
+        }
+    }
+
+    fn invalidate_text_snapshots(&mut self) {
+        self.text_snapshots.clear();
+        let pending = self.pending_text_snapshots.drain().collect::<Vec<_>>();
+        for key in pending {
+            self.cancel_text_snapshot(key);
+        }
+        self.failed_text_snapshots.clear();
+        self.wanted_text_snapshots.clear();
+    }
+
+    fn cancel_text_snapshot(&self, key: TextSnapshotKey) {
+        if let Some(service) = &self.service {
+            service.cancel_text_snapshot(&TextSnapshotRequest {
+                page_index: key.page_index,
+                expected_revision: key.revision,
+            });
+        }
+    }
+
+    // =================================================================
+    // テキスト選択の要求と追跡
+    // =================================================================
     fn request_selection(&mut self, page_index: usize, start: PagePoint, end: PagePoint) {
         self.selection_generation = self.selection_generation.wrapping_add(1);
         let generation = self.selection_generation;
@@ -6271,6 +6181,39 @@ impl DocumentTab {
         }
     }
 
+    fn has_active_selection_request(&self) -> bool {
+        !self.selection_requests_in_flight.is_empty()
+    }
+
+    fn selection_request_completed(&mut self, generation: u64) {
+        if let Some(position) = self
+            .selection_requests_in_flight
+            .iter()
+            .position(|request| *request == generation)
+        {
+            self.selection_requests_in_flight.remove(position);
+        } else if let Some(position) = self
+            .invalidated_selection_requests
+            .iter()
+            .position(|request| *request == generation)
+        {
+            self.invalidated_selection_requests.remove(position);
+        }
+    }
+
+    fn selection_request_failed(&mut self) {
+        // Failed("selection") は generation を持たないため、先に無効化済み要求を消費する。
+        // 現行要求は FIFO で保ち、複数要求の古い失敗が新しい要求を解除しないようにする。
+        if self.invalidated_selection_requests.pop_front().is_none() {
+            self.selection_requests_in_flight.pop_front();
+        }
+    }
+
+    fn invalidate_selection_requests(&mut self) {
+        self.invalidated_selection_requests
+            .append(&mut self.selection_requests_in_flight);
+    }
+
     fn clear_selection(&mut self) {
         // generation を進め、以前のドラッグに対するワーカー結果が明示的なクリック消去後に
         // 選択を復元するのを防ぐ。選択要求をキャンセルする worker API はないため、古い
@@ -6278,6 +6221,184 @@ impl DocumentTab {
         self.selection_generation = self.selection_generation.wrapping_add(1);
         self.invalidate_selection_requests();
         self.selection = None;
+    }
+
+    fn clear_selection_tracking(&mut self) {
+        self.selection_requests_in_flight.clear();
+        self.invalidated_selection_requests.clear();
+    }
+
+    // =================================================================
+    // アウトラインの要求と追跡
+    // =================================================================
+    fn request_outline(&mut self) -> bool {
+        if self.outline_requested {
+            return false;
+        }
+        if self.send(DocumentCommand::LoadOutline) {
+            self.outline_requested = true;
+            self.outline_in_flight = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn outline_request_completed(&mut self) {
+        self.outline_in_flight = false;
+    }
+
+    fn outline_request_failed(&mut self) {
+        self.outline_in_flight = false;
+    }
+
+    fn cancel_outline_request(&mut self) {
+        if self.outline_in_flight {
+            self.outline_requested = false;
+        }
+        self.outline_in_flight = false;
+    }
+
+    fn invalidate_outline_request(&mut self) {
+        self.outline = None;
+        self.outline_requested = false;
+        self.outline_in_flight = false;
+    }
+
+    // =================================================================
+    // ページ注釈の要求と無効化
+    // =================================================================
+    fn prepare_annotation_pages(
+        &mut self,
+        page_indices: impl Iterator<Item = usize>,
+        revision: u64,
+    ) {
+        let wanted = page_indices
+            .map(|page_index| AnnotationPageRequest {
+                page_index,
+                expected_revision: revision,
+            })
+            .collect::<HashSet<_>>();
+        self.annotation_pages
+            .retain(|request, _| wanted.contains(request));
+        self.failed_annotation_pages
+            .retain(|request| wanted.contains(request));
+        self.wanted_annotation_pages = wanted;
+
+        // 表示中に失敗したページは要求対象集合から離れて再び入るまでブロックする。
+        // 保留中の古いページは revision 確認でワーカー応答を拒否するため無害である。
+        let requests = self
+            .wanted_annotation_pages
+            .iter()
+            .filter(|request| {
+                !self.annotation_pages.contains_key(request)
+                    && !self.pending_annotation_pages.contains(request)
+                    && !self.failed_annotation_pages.contains(request)
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        for request in requests {
+            if self.send(DocumentCommand::LoadAnnotations(request)) {
+                self.pending_annotation_pages.insert(request);
+            }
+        }
+    }
+
+    fn invalidate_annotation_pages(&mut self) {
+        self.annotation_pages.clear();
+        self.pending_annotation_pages.clear();
+        self.failed_annotation_pages.clear();
+        self.wanted_annotation_pages.clear();
+    }
+
+    // =================================================================
+    // ハイライト一覧の索引作成と更新
+    // =================================================================
+    /// サイドバーが初めて表示された後に、そのタブの Highlight スキャンを開始する。
+    fn start_highlight_index(&mut self) {
+        if !self.highlight_index.started {
+            let Some(info) = &self.info else {
+                return;
+            };
+            self.highlight_index
+                .initialize(info.revision, info.page_bounds.len());
+            if !self.send(DocumentCommand::SetHighlightIndexGeneration(
+                self.highlight_index.generation,
+            )) {
+                self.highlight_index.error =
+                    Some("ハイライト一覧の読み込みを開始できませんでした。".to_owned());
+                return;
+            }
+        }
+        self.queue_next_highlight_index_batch();
+    }
+
+    /// xref が変化した可能性があるとき、古いバッチをすべて取り消してインデックスを再構築する。
+    fn reset_highlight_index(&mut self, revision: u64, total_pages: usize) {
+        let Some(generation) = self.highlight_index.reset(revision, total_pages) else {
+            return;
+        };
+        let _queued = self.send(DocumentCommand::SetHighlightIndexGeneration(generation));
+        self.queue_next_highlight_index_batch();
+    }
+
+    /// 同じ文書の完了済みページを保持しつつ、編集された 1 ページを更新する。
+    fn refresh_highlight_index_page(
+        &mut self,
+        page_index: usize,
+        revision: u64,
+        total_pages: usize,
+    ) {
+        let Some(generation) = self
+            .highlight_index
+            .refresh(page_index, revision, total_pages)
+        else {
+            return;
+        };
+        let _queued = self.send(DocumentCommand::SetHighlightIndexGeneration(generation));
+        self.queue_next_highlight_index_batch();
+    }
+
+    fn cancel_highlight_index_work(&mut self) {
+        let Some(generation) = self.highlight_index.cancel() else {
+            return;
+        };
+        let _queued = self.send(DocumentCommand::SetHighlightIndexGeneration(generation));
+    }
+
+    fn reconnect_highlight_index(&mut self) {
+        if !self.highlight_index.started {
+            return;
+        }
+        if !self.send(DocumentCommand::SetHighlightIndexGeneration(
+            self.highlight_index.generation,
+        )) {
+            self.highlight_index.error =
+                Some("ハイライト一覧の読み込みを再開できませんでした。".to_owned());
+            return;
+        }
+        self.highlight_index.error = None;
+        self.queue_next_highlight_index_batch();
+    }
+
+    fn queue_next_highlight_index_batch(&mut self) {
+        let Some(request) = next_highlight_index_request(&self.highlight_index) else {
+            return;
+        };
+
+        if self.send(DocumentCommand::LoadHighlightIndexBatch(request)) {
+            self.highlight_index.in_flight = Some(request);
+        } else {
+            self.highlight_index.refresh_page = None;
+            self.highlight_index.error = Some("ハイライト一覧を読み込めませんでした。".to_owned());
+        }
+    }
+
+    fn receive_highlight_index_batch(&mut self, batch: HighlightIndexBatch) {
+        if !apply_highlight_index_batch(&mut self.highlight_index, batch) {
+            return;
+        }
+        self.queue_next_highlight_index_batch();
     }
 }
 
@@ -6421,74 +6542,15 @@ impl eframe::App for PrototypeApp {
     }
 }
 
-/// 最も長く未使用で完全にサスペンド可能な文書を選び、表示中タブはすべて除外する。
-fn oldest_suspendable_index(
-    visible_indices: &[usize],
-    candidates: &[(bool, u64)],
-) -> Option<usize> {
-    candidates
-        .iter()
-        .enumerate()
-        .filter(|(index, (is_suspendable, _))| !visible_indices.contains(index) && *is_suspendable)
-        .min_by_key(|(_, (_, last_selected))| *last_selected)
-        .map(|(index, _)| index)
-}
-
-/// 内部ワーカー操作タグを、リリース UI で案内できるメッセージへ変換する。
-fn document_failure_message(operation: &str, detail: &str) -> String {
-    // バックエンドの詳細は診断用に保持するが、先頭の要約では失敗内容とユーザーが
-    // 次にできることを常に日本語で説明する。
-    let guidance = match operation {
-        "open" => "PDFを開けませんでした。ファイルが破損していないか確認してください。",
-        "resume" | "document-info" => {
-            "PDFを再開できませんでした。ファイルの変更を確認し、タブを開き直してください。"
-        }
-        "render" => "ページを表示できませんでした。PDFを開き直してください。",
-        "selection" => "テキストを選択できませんでした。選択し直してください。",
-        "highlight" | "highlight-state" => {
-            "Highlightを作成できませんでした。PDFの編集制限を確認してください。"
-        }
-        "annotation-update" | "annotation-update-state" => {
-            "注釈を更新できませんでした。PDFの編集制限と注釈ロックを確認してください。"
-        }
-        "annotation-delete" | "annotation-delete-state" => {
-            "注釈を削除できませんでした。PDFの編集制限と注釈ロックを確認してください。"
-        }
-        "undo" | "undo-state" => {
-            "編集を元に戻せませんでした。PDFを開き直して状態を確認してください。"
-        }
-        "outline" => "目次を読み込めませんでした。PDFを開き直してください。",
-        "search" => "PDF内を検索できませんでした。検索語を確認して再実行してください。",
-        "print" => "PDFを印刷できませんでした。プリンターの状態と設定を確認してください。",
-        "save" => "PDFを保存できませんでした。ファイルの書き込み権限と空き容量を確認してください。",
-        _ => "PDFの処理に失敗しました。タブを開き直してください。",
-    };
-    format!("{guidance} 詳細: {detail}")
-}
-
-fn repaint_delay(active_work: bool, external_wait: bool) -> Duration {
-    if active_work {
-        ACTIVE_REPAINT_DELAY
-    } else if external_wait {
-        EXTERNAL_WAIT_REPAINT_DELAY
-    } else {
-        IDLE_REPAINT_DELAY
-    }
-}
-
-fn earliest_visible_fit_render_deadline(
-    documents: &[DocumentTab],
-    visible_indices: &[usize],
-) -> Option<Instant> {
-    visible_indices
-        .iter()
-        .filter_map(|index| documents.get(*index))
-        .filter_map(DocumentTab::fit_render_deadline)
-        .min()
-}
-
-fn document_save_blocks_close(save_in_flight: bool) -> bool {
-    save_in_flight
+// =================================================================
+// 文書ファイルの判定・バージョン確認・保存先
+// =================================================================
+fn is_pdf_path(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
 }
 
 /// 同一フォルダだけを走査し、元の file identity と一致する候補を名前変更として扱う。
@@ -6532,6 +6594,85 @@ fn canonical_save_as_destination(path: &Path) -> std::result::Result<PathBuf, St
         .join(file_name))
 }
 
+// =================================================================
+// ワーカーの文書エラーとクローズ条件
+// =================================================================
+/// 内部ワーカー操作タグを、リリース UI で案内できるメッセージへ変換する。
+fn document_failure_message(operation: &str, detail: &str) -> String {
+    // バックエンドの詳細は診断用に保持するが、先頭の要約では失敗内容とユーザーが
+    // 次にできることを常に日本語で説明する。
+    let guidance = match operation {
+        "open" => "PDFを開けませんでした。ファイルが破損していないか確認してください。",
+        "resume" | "document-info" => {
+            "PDFを再開できませんでした。ファイルの変更を確認し、タブを開き直してください。"
+        }
+        "render" => "ページを表示できませんでした。PDFを開き直してください。",
+        "selection" => "テキストを選択できませんでした。選択し直してください。",
+        "highlight" | "highlight-state" => {
+            "Highlightを作成できませんでした。PDFの編集制限を確認してください。"
+        }
+        "annotation-update" | "annotation-update-state" => {
+            "注釈を更新できませんでした。PDFの編集制限と注釈ロックを確認してください。"
+        }
+        "annotation-delete" | "annotation-delete-state" => {
+            "注釈を削除できませんでした。PDFの編集制限と注釈ロックを確認してください。"
+        }
+        "undo" | "undo-state" => {
+            "編集を元に戻せませんでした。PDFを開き直して状態を確認してください。"
+        }
+        "outline" => "目次を読み込めませんでした。PDFを開き直してください。",
+        "search" => "PDF内を検索できませんでした。検索語を確認して再実行してください。",
+        "print" => "PDFを印刷できませんでした。プリンターの状態と設定を確認してください。",
+        "save" => "PDFを保存できませんでした。ファイルの書き込み権限と空き容量を確認してください。",
+        _ => "PDFの処理に失敗しました。タブを開き直してください。",
+    };
+    format!("{guidance} 詳細: {detail}")
+}
+
+fn document_save_blocks_close(save_in_flight: bool) -> bool {
+    save_in_flight
+}
+
+// =================================================================
+// サスペンド対象と再描画時刻の判定
+// =================================================================
+/// 最も長く未使用で完全にサスペンド可能な文書を選び、表示中タブはすべて除外する。
+fn oldest_suspendable_index(
+    visible_indices: &[usize],
+    candidates: &[(bool, u64)],
+) -> Option<usize> {
+    candidates
+        .iter()
+        .enumerate()
+        .filter(|(index, (is_suspendable, _))| !visible_indices.contains(index) && *is_suspendable)
+        .min_by_key(|(_, (_, last_selected))| *last_selected)
+        .map(|(index, _)| index)
+}
+
+fn repaint_delay(active_work: bool, external_wait: bool) -> Duration {
+    if active_work {
+        ACTIVE_REPAINT_DELAY
+    } else if external_wait {
+        EXTERNAL_WAIT_REPAINT_DELAY
+    } else {
+        IDLE_REPAINT_DELAY
+    }
+}
+
+fn earliest_visible_fit_render_deadline(
+    documents: &[DocumentTab],
+    visible_indices: &[usize],
+) -> Option<Instant> {
+    visible_indices
+        .iter()
+        .filter_map(|index| documents.get(*index))
+        .filter_map(DocumentTab::fit_render_deadline)
+        .min()
+}
+
+// =================================================================
+// テキスト・注釈・サムネイルの結果の判定
+// =================================================================
 fn text_snapshot_result_is_current(
     is_visible: bool,
     key: TextSnapshotKey,
@@ -6545,17 +6686,6 @@ fn text_snapshot_result_is_current(
         && current_revision == Some(key.revision)
         && key.page_index < page_count
         && wanted.contains(&key)
-}
-
-fn annotation_page_result_is_current(
-    is_visible: bool,
-    request: AnnotationPageRequest,
-    current_revision: Option<u64>,
-    wanted: &HashSet<AnnotationPageRequest>,
-) -> bool {
-    // 注釈 xref は文書内で可変な同一性である。非表示タブ、古い revision、表示外の
-    // ページからの結果を現在の UI の編集対象にしてはならない。
-    is_visible && current_revision == Some(request.expected_revision) && wanted.contains(&request)
 }
 
 fn retain_visible_text_failures(
@@ -6574,6 +6704,17 @@ fn retain_visible_text_failures(
     }
 }
 
+fn annotation_page_result_is_current(
+    is_visible: bool,
+    request: AnnotationPageRequest,
+    current_revision: Option<u64>,
+    wanted: &HashSet<AnnotationPageRequest>,
+) -> bool {
+    // 注釈 xref は文書内で可変な同一性である。非表示タブ、古い revision、表示外の
+    // ページからの結果を現在の UI の編集対象にしてはならない。
+    is_visible && current_revision == Some(request.expected_revision) && wanted.contains(&request)
+}
+
 fn mark_thumbnail_failed(
     pending: &mut HashSet<ThumbnailCacheKey>,
     failed: &mut HashSet<ThumbnailCacheKey>,
@@ -6585,6 +6726,9 @@ fn mark_thumbnail_failed(
     failed.insert(key);
 }
 
+// =================================================================
+// ページ番号欄とツールバーの入力部品
+// =================================================================
 fn page_number_input_columns(page_count: usize) -> usize {
     page_count
         .max(1)
@@ -6618,6 +6762,9 @@ fn page_number_id(document_id: u64) -> Id {
     Id::new(("pdf-page-number", document_id))
 }
 
+// =================================================================
+// コピーとハイライトのショートカット判定
+// =================================================================
 fn consume_highlight_shortcut(context: &egui::Context, active_text_input: Option<Id>) -> bool {
     if active_text_input.is_some() {
         // 単独の `h` はフォーカス中のエディターに属する。ここで消費すると文字を落とし、
@@ -6674,14 +6821,9 @@ fn consume_pdf_copy_event(
     })
 }
 
-fn is_pdf_path(path: &Path) -> bool {
-    path.is_file()
-        && path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
-}
-
+// =================================================================
+// 描画時間とメモリの診断表示
+// =================================================================
 #[cfg(debug_assertions)]
 fn milliseconds(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1_000.0
