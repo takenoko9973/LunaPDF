@@ -1,4 +1,7 @@
+use super::navigation::{single_page_centered_offset, single_page_geometry};
 use super::*;
+use crate::render::tiles::TileGrid;
+use crate::ui::viewport::{screen_rect_for_tile, tile_rect_for_page};
 
 // =================================================================
 // 描画条件ごとのタイルキャッシュ
@@ -315,7 +318,8 @@ pub(super) fn prioritized_tile_specs(
         specs
             .into_iter()
             .map(|spec| {
-                let tile_rect = logical_tile_rect(page_rect, grid, spec);
+                let tile_rect =
+                    tile_rect_for_page(page_rect, grid.pixel_width(), grid.pixel_height(), spec);
                 (spec, tile_priority(tile_rect, visible_viewport))
             })
             .collect(),
@@ -364,7 +368,10 @@ pub(super) fn tile_specs_intersecting_viewport(
     Some(
         specs
             .into_iter()
-            .filter(|spec| logical_tile_rect(page_rect, grid, *spec).intersects(request_viewport))
+            .filter(|spec| {
+                tile_rect_for_page(page_rect, grid.pixel_width(), grid.pixel_height(), *spec)
+                    .intersects(request_viewport)
+            })
             .collect(),
     )
 }
@@ -392,18 +399,6 @@ pub(super) fn logical_edge_to_pixel(
         scaled.floor()
     };
     Some(rounded.clamp(0.0, pixel_extent as f32) as u32)
-}
-
-pub(super) fn logical_tile_rect(page_rect: Rect, grid: TileGrid, spec: TileSpec) -> Rect {
-    let width = grid.pixel_width() as f32;
-    let height = grid.pixel_height() as f32;
-    let left = page_rect.left() + page_rect.width() * spec.pixel_x as f32 / width;
-    let top = page_rect.top() + page_rect.height() * spec.pixel_y as f32 / height;
-    let right =
-        page_rect.left() + page_rect.width() * (spec.pixel_x + spec.pixel_width) as f32 / width;
-    let bottom =
-        page_rect.top() + page_rect.height() * (spec.pixel_y + spec.pixel_height) as f32 / height;
-    Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom))
 }
 
 pub(super) fn tile_priority(tile_rect: Rect, visible_viewport: Rect) -> RenderPriority {
@@ -855,7 +850,13 @@ mod tests {
             grid.pixel_width()
         );
         assert_eq!(
-            logical_tile_rect(page_rect, grid, *rightmost).right(),
+            tile_rect_for_page(
+                page_rect,
+                grid.pixel_width(),
+                grid.pixel_height(),
+                *rightmost
+            )
+            .right(),
             page_rect.right()
         );
     }
@@ -879,7 +880,13 @@ mod tests {
             grid.pixel_width()
         );
         assert_eq!(
-            logical_tile_rect(page_rect, grid, *rightmost).right(),
+            tile_rect_for_page(
+                page_rect,
+                grid.pixel_width(),
+                grid.pixel_height(),
+                *rightmost
+            )
+            .right(),
             page_rect.right()
         );
     }
@@ -906,7 +913,13 @@ mod tests {
                 grid.pixel_width()
             );
             assert_eq!(
-                logical_tile_rect(page_rect, grid, *rightmost).right(),
+                tile_rect_for_page(
+                    page_rect,
+                    grid.pixel_width(),
+                    grid.pixel_height(),
+                    *rightmost
+                )
+                .right(),
                 page_rect.right()
             );
         }

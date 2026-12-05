@@ -1,6 +1,9 @@
 use super::*;
-
-use crate::domain::selection::{PageLink, PageQuad};
+use crate::app::document_view::SINGLE_PAGE_EDGE_TOLERANCE_POINTS;
+use crate::app::navigation::{
+    clamp_scroll_offset, scroll_area_state_id, single_page_geometry, single_page_wheel_steps,
+};
+use crate::domain::selection::{PageLink, PageLinkTarget, PageQuad};
 use eframe::egui::LayerId;
 
 // =================================================================

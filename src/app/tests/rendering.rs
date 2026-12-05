@@ -1,6 +1,9 @@
 use super::*;
 
-use crate::app::rendering::{logical_tile_rect, tile_specs_intersecting_viewport};
+use crate::app::navigation::single_page_geometry;
+use crate::app::rendering::tile_specs_intersecting_viewport;
+use crate::render::tiles::TileGrid;
+use crate::ui::viewport::tile_rect_for_page;
 
 // =================================================================
 // Fit の表示範囲と描画世代の更新
@@ -102,7 +105,13 @@ fn landscape_fit_page_scroll_area_exposes_the_page_right_edge() {
                 grid.pixel_width()
             );
             assert_eq!(
-                logical_tile_rect(metrics.page_content_rect, grid, *rightmost).right(),
+                tile_rect_for_page(
+                    metrics.page_content_rect,
+                    grid.pixel_width(),
+                    grid.pixel_height(),
+                    *rightmost
+                )
+                .right(),
                 metrics.page_content_rect.right()
             );
         }
