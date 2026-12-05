@@ -1,12 +1,13 @@
 use std::fs::File;
-use std::io::{BufReader, Write};
+use std::io::BufReader;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, anyhow};
-use tempfile::NamedTempFile;
+use anyhow::{Context, Result};
 
 use crate::domain::settings::AppSettings;
 use crate::persistence::session_store::SessionStore;
+
+use super::write_json_atomically;
 
 const SETTINGS_FILE_NAME: &str = "settings.json";
 
@@ -46,30 +47,7 @@ impl SettingsStore {
         settings
             .validate()
             .context("validate settings before save")?;
-        let parent = self
-            .path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .ok_or_else(|| anyhow!("settings path has no parent directory"))?;
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create settings directory {}", parent.display()))?;
-
-        let serialized = serde_json::to_vec_pretty(settings).context("serialize settings")?;
-        let mut temporary = NamedTempFile::new_in(parent)
-            .with_context(|| format!("create temporary settings in {}", parent.display()))?;
-        temporary
-            .write_all(&serialized)
-            .context("write temporary settings")?;
-        temporary.flush().context("flush temporary settings")?;
-        temporary
-            .as_file()
-            .sync_all()
-            .context("sync temporary settings")?;
-        temporary
-            .persist(&self.path)
-            .map_err(|error| error.error)
-            .with_context(|| format!("replace settings file {}", self.path.display()))?;
-        Ok(())
+        write_json_atomically(&self.path, settings, "settings")
     }
 }
 

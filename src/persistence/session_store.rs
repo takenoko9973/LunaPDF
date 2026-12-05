@@ -1,14 +1,14 @@
 use std::env;
 use std::fs::File;
-use std::io::{BufReader, Write};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use tempfile::NamedTempFile;
 
 use crate::domain::session::SessionState;
 
 use super::session_codec::decode_session;
+use super::write_json_atomically;
 
 const SESSION_FILE_NAME: &str = "session.json";
 
@@ -61,30 +61,7 @@ impl SessionStore {
     /// フラッシュと同期で置換境界を明示し、バックアップやサイドカーファイルを残さない。
     pub(crate) fn save(&self, state: &SessionState) -> Result<()> {
         state.validate().context("validate session before save")?;
-        let parent = self
-            .path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .ok_or_else(|| anyhow!("session path has no parent directory"))?;
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create session directory {}", parent.display()))?;
-
-        let serialized = serde_json::to_vec_pretty(state).context("serialize session")?;
-        let mut temporary = NamedTempFile::new_in(parent)
-            .with_context(|| format!("create temporary session in {}", parent.display()))?;
-        temporary
-            .write_all(&serialized)
-            .context("write temporary session")?;
-        temporary.flush().context("flush temporary session")?;
-        temporary
-            .as_file()
-            .sync_all()
-            .context("sync temporary session")?;
-        temporary
-            .persist(&self.path)
-            .map_err(|error| error.error)
-            .with_context(|| format!("replace session file {}", self.path.display()))?;
-        Ok(())
+        write_json_atomically(&self.path, state, "session")
     }
 }
 
