@@ -801,6 +801,61 @@ fn queued_save_blocks_close_until_document_returns_clean() {
 }
 
 #[test]
+fn window_close_preserves_all_tabs_when_session_save_fails_after_printing() {
+    let directory = tempfile::tempdir().unwrap();
+    let first = directory.path().join("first.pdf");
+    let second = directory.path().join("second.pdf");
+    write_blank_pdf(&first);
+    write_blank_pdf(&second);
+    let session_path = directory.path().join("session.json");
+    let mut app =
+        PrototypeApp::from_startup(vec![first, second], SessionStore::new(session_path.clone()));
+    finish_async_document_opens(&mut app);
+    let original_session = app.current_session();
+    assert_eq!(original_session.tabs.len(), 2);
+    std::fs::create_dir(&session_path).unwrap();
+
+    let context = egui::Context::default();
+    let mut close_input = egui::RawInput::default();
+    close_input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+
+    app.documents[0].print_in_flight = true;
+    app.request_close_all();
+    assert!(app.close_flow.close_all_pending);
+    let _ = context.run_ui(close_input.clone(), |ui| {
+        app.handle_window_close(ui.ctx(), false);
+    });
+    assert!(app.close_flow.session_close_failure.is_none());
+
+    app.documents[0].print_in_flight = false;
+    app.resume_pending_closes(&context);
+    let message = app.close_flow.session_close_failure.clone().unwrap();
+    assert!(!app.close_flow.allow_window_close);
+    assert_eq!(app.current_session().tabs, original_session.tabs);
+
+    app.apply_session_close_decision(SessionCloseDecision::Cancel, message, &context);
+    app.resume_pending_closes(&context);
+    assert!(!app.close_flow.is_active());
+    assert_eq!(app.current_session().tabs, original_session.tabs);
+
+    let _ = context.run_ui(close_input, |ui| {
+        app.handle_window_close(ui.ctx(), false);
+    });
+    let message = app.close_flow.session_close_failure.clone().unwrap();
+    std::fs::remove_dir(&session_path).unwrap();
+    app.apply_session_close_decision(SessionCloseDecision::Retry, message, &context);
+    assert!(app.close_flow.allow_window_close);
+    let saved = SessionStore::new(session_path).load().unwrap().unwrap();
+    assert_eq!(saved.tabs, original_session.tabs);
+    assert_eq!(saved.layout, original_session.layout);
+}
+
+#[test]
 fn window_close_waits_for_pending_session_restore_before_saving() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("restore.pdf");

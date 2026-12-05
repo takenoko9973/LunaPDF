@@ -831,12 +831,7 @@ impl PrototypeApp {
             }
         }
     }
-}
 
-// =================================================================
-// 配置済みページの描画と入力
-// =================================================================
-impl PrototypeApp {
     // =================================================================
     // ポインター操作と自動スクロールの中断
     // =================================================================
@@ -963,7 +958,6 @@ impl PrototypeApp {
             // 変わった反対側ペインの可視要求は残す。
             let tab = &mut self.documents[previous_visible];
             tab.tile_state.cancel_requests(tab.service.as_ref());
-            tab.tile_state.fit_render_deadline = None;
             tab.invalidate_text_snapshots();
             tab.invalidate_annotation_pages();
             let generation = tab.search.interrupt();
@@ -1034,6 +1028,9 @@ impl PrototypeApp {
     }
 }
 
+// =================================================================
+// 配置済みページの描画と入力
+// =================================================================
 fn paint_placed_page(
     ui: &mut egui::Ui,
     tab: &mut DocumentTab,

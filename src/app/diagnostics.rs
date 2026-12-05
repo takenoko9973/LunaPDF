@@ -8,9 +8,9 @@ use crate::persistence::session_store::SessionStore;
 
 use super::{PageTransitionPerformance, PrototypeApp, RenderPerformance, ZoomPerformance};
 
-pub(super) const SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
-pub(super) const WARMUP_DURATION: Duration = Duration::from_secs(180);
-pub(super) const RSS_DETAIL_THRESHOLD_BYTES: usize = 100 * 1_024 * 1_024;
+const SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
+const WARMUP_DURATION: Duration = Duration::from_secs(180);
+const RSS_DETAIL_THRESHOLD_BYTES: usize = 100 * 1_024 * 1_024;
 
 const DIAGNOSTICS_DIRECTORY_NAME: &str = "diagnostics";
 
@@ -102,28 +102,28 @@ const DOCUMENT_FOREGROUND_QUEUE_COLUMN: usize = 54;
 // メモリとキャッシュの計測値
 // =================================================================
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct LruSnapshot {
-    pub(super) count: usize,
-    pub(super) current_weight_bytes: usize,
-    pub(super) budget_bytes: usize,
+struct LruSnapshot {
+    count: usize,
+    current_weight_bytes: usize,
+    budget_bytes: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct ContainerCounts {
-    pub(super) tiles: usize,
-    pub(super) pending_tiles: usize,
-    pub(super) wanted_tiles: usize,
-    pub(super) visible_tiles: usize,
-    pub(super) thumbnails: usize,
-    pub(super) pending_thumbnails: usize,
-    pub(super) text_snapshots: usize,
-    pub(super) pending_text_snapshots: usize,
-    pub(super) annotation_pages: usize,
-    pub(super) pending_annotation_pages: usize,
-    pub(super) highlight_index_pages: usize,
-    pub(super) highlight_index_items: usize,
-    pub(super) search_pages: usize,
-    pub(super) search_matches: usize,
+struct ContainerCounts {
+    tiles: usize,
+    pending_tiles: usize,
+    wanted_tiles: usize,
+    visible_tiles: usize,
+    thumbnails: usize,
+    pending_thumbnails: usize,
+    text_snapshots: usize,
+    pending_text_snapshots: usize,
+    annotation_pages: usize,
+    pending_annotation_pages: usize,
+    highlight_index_pages: usize,
+    highlight_index_items: usize,
+    search_pages: usize,
+    search_matches: usize,
 }
 
 impl ContainerCounts {
@@ -156,30 +156,30 @@ impl ContainerCounts {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(super) struct DocumentDiagnosticsSnapshot {
-    pub(super) document_id: u64,
-    pub(super) state: &'static str,
-    pub(super) active: bool,
-    pub(super) visible: bool,
-    pub(super) containers: ContainerCounts,
-    pub(super) worker: WorkerQueueSnapshot,
+struct DocumentDiagnosticsSnapshot {
+    document_id: u64,
+    state: &'static str,
+    active: bool,
+    visible: bool,
+    containers: ContainerCounts,
+    worker: WorkerQueueSnapshot,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(super) struct DiagnosticsSnapshot {
-    pub(super) physical_mem_bytes: Option<usize>,
-    pub(super) gpu_tile_lru: LruSnapshot,
-    pub(super) thumbnail_lru: LruSnapshot,
-    pub(super) tab_count: usize,
-    pub(super) visible_tab_count: usize,
-    pub(super) active_document_id: Option<u64>,
-    pub(super) containers: ContainerCounts,
-    pub(super) worker: WorkerQueueSnapshot,
-    pub(super) documents: Vec<DocumentDiagnosticsSnapshot>,
+struct DiagnosticsSnapshot {
+    physical_mem_bytes: Option<usize>,
+    gpu_tile_lru: LruSnapshot,
+    thumbnail_lru: LruSnapshot,
+    tab_count: usize,
+    visible_tab_count: usize,
+    active_document_id: Option<u64>,
+    containers: ContainerCounts,
+    worker: WorkerQueueSnapshot,
+    documents: Vec<DocumentDiagnosticsSnapshot>,
 }
 
 impl DiagnosticsSnapshot {
-    pub(super) fn from_documents(
+    fn from_documents(
         physical_mem_bytes: Option<usize>,
         gpu_tile_lru: LruSnapshot,
         thumbnail_lru: LruSnapshot,
@@ -228,12 +228,12 @@ pub(super) enum DisplayRenderState {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct DisplayReadiness {
-    pub(super) unavailable: bool,
-    pub(super) render: DisplayRenderState,
-    pub(super) has_visible_request: bool,
-    pub(super) has_pending_visible_request: bool,
-    pub(super) has_visible_result: bool,
+struct DisplayReadiness {
+    unavailable: bool,
+    render: DisplayRenderState,
+    has_visible_request: bool,
+    has_pending_visible_request: bool,
+    has_visible_result: bool,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -262,7 +262,7 @@ impl DisplayReadiness {
 /// 初期表示の要求と結果が揃ったかを、既存のDocumentTab状態から判定する。
 ///
 /// 復元なしの空起動や表示不能文書を、表示安定として扱わない。
-pub(super) fn display_is_stable(documents: &[DisplayReadiness]) -> bool {
+fn display_is_stable(documents: &[DisplayReadiness]) -> bool {
     !documents.is_empty()
         && documents
             .iter()
@@ -273,7 +273,7 @@ pub(super) fn display_is_stable(documents: &[DisplayReadiness]) -> bool {
 ///
 /// 描画失敗、空ページ、休止・エラー状態は表示安定とは別の終端である。正常な文書が
 /// 同時に表示される場合は、その可視要求が完了してから一つのイベントへまとめる。
-pub(super) fn display_is_unavailable(documents: &[DisplayReadiness], allow_empty: bool) -> bool {
+fn display_is_unavailable(documents: &[DisplayReadiness], allow_empty: bool) -> bool {
     if documents.is_empty() {
         return allow_empty;
     }
@@ -292,13 +292,13 @@ pub(super) fn display_is_unavailable(documents: &[DisplayReadiness], allow_empty
 // 計測間隔と詳細記録の状態
 // =================================================================
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct SamplingTick {
-    pub(super) phase: DiagnosticsPhase,
-    pub(super) sampling_started: bool,
-    pub(super) detail_due: bool,
+struct SamplingTick {
+    phase: DiagnosticsPhase,
+    sampling_started: bool,
+    detail_due: bool,
 }
 
-pub(super) struct SamplingState {
+struct SamplingState {
     started_at: Instant,
     phase: DiagnosticsPhase,
     warmup_until: Option<Instant>,
@@ -310,7 +310,7 @@ impl SamplingState {
     // =================================================================
     // 測定状態の初期化と表示フェーズの遷移
     // =================================================================
-    pub(super) fn new(started_at: Instant) -> Self {
+    fn new(started_at: Instant) -> Self {
         Self {
             started_at,
             phase: DiagnosticsPhase::Startup,
@@ -320,11 +320,11 @@ impl SamplingState {
         }
     }
 
-    pub(super) fn phase(&self) -> DiagnosticsPhase {
+    fn phase(&self) -> DiagnosticsPhase {
         self.phase
     }
 
-    pub(super) fn begin_restore(&mut self, _now: Instant) -> bool {
+    fn begin_restore(&mut self, _now: Instant) -> bool {
         if self.phase != DiagnosticsPhase::Startup {
             return false;
         }
@@ -332,7 +332,7 @@ impl SamplingState {
         true
     }
 
-    pub(super) fn restore_complete(&mut self, _now: Instant) -> bool {
+    fn restore_complete(&mut self, _now: Instant) -> bool {
         if self.phase != DiagnosticsPhase::Restore {
             return false;
         }
@@ -340,7 +340,7 @@ impl SamplingState {
         true
     }
 
-    pub(super) fn display_stable(&mut self, now: Instant) -> bool {
+    fn display_stable(&mut self, now: Instant) -> bool {
         if !matches!(
             self.phase,
             DiagnosticsPhase::Startup | DiagnosticsPhase::DisplayPending
@@ -351,7 +351,7 @@ impl SamplingState {
         true
     }
 
-    pub(super) fn display_unavailable(&mut self, now: Instant) -> bool {
+    fn display_unavailable(&mut self, now: Instant) -> bool {
         if !matches!(
             self.phase,
             DiagnosticsPhase::Startup | DiagnosticsPhase::DisplayPending
@@ -371,11 +371,11 @@ impl SamplingState {
     // =================================================================
     // サンプルの間隔と詳細記録の判定
     // =================================================================
-    pub(super) fn sample_due(&self, now: Instant) -> bool {
+    fn sample_due(&self, now: Instant) -> bool {
         self.next_sample_at.is_some_and(|next| now >= next)
     }
 
-    pub(super) fn tick(&mut self, now: Instant, rss: Option<usize>) -> Option<SamplingTick> {
+    fn tick(&mut self, now: Instant, rss: Option<usize>) -> Option<SamplingTick> {
         if !self.sample_due(now) {
             return None;
         }
@@ -469,7 +469,7 @@ impl Diagnostics {
         self.write_event(now, "restore", "restore_complete");
     }
 
-    pub(super) fn display_stable(&mut self, now: Instant) {
+    fn display_stable(&mut self, now: Instant) {
         if !self.state.display_stable(now) {
             return;
         }
@@ -477,7 +477,7 @@ impl Diagnostics {
         self.write_event(now, "warmup", "warmup_start");
     }
 
-    pub(super) fn display_unavailable(&mut self, now: Instant) {
+    fn display_unavailable(&mut self, now: Instant) {
         if !self.state.display_unavailable(now) {
             return;
         }
@@ -492,11 +492,11 @@ impl Diagnostics {
     // =================================================================
     // 計測値のサンプリング
     // =================================================================
-    pub(super) fn sample_due(&self, now: Instant) -> bool {
+    fn sample_due(&self, now: Instant) -> bool {
         self.state.sample_due(now)
     }
 
-    pub(super) fn sample(&mut self, now: Instant, snapshot: &DiagnosticsSnapshot) {
+    fn sample(&mut self, now: Instant, snapshot: &DiagnosticsSnapshot) {
         let Some(tick) = self.state.tick(now, snapshot.physical_mem_bytes) else {
             return;
         };
@@ -578,15 +578,15 @@ fn open_diagnostics_file(session_store: &SessionStore) -> std::io::Result<File> 
 // =================================================================
 // TSV のヘッダーとイベント・計測値の行
 // =================================================================
-pub(super) fn header_line() -> String {
+fn header_line() -> String {
     HEADER_COLUMNS.join("\t")
 }
 
-pub(super) fn render_event_line(phase: &str, event: &str, elapsed_s: f64) -> String {
+fn render_event_line(phase: &str, event: &str, elapsed_s: f64) -> String {
     render_line("event", phase, event, elapsed_s, None, None)
 }
 
-pub(super) fn render_sample_line(
+fn render_sample_line(
     phase: &str,
     event: &str,
     elapsed_s: f64,
@@ -595,7 +595,7 @@ pub(super) fn render_sample_line(
     render_line("sample", phase, event, elapsed_s, Some(snapshot), None)
 }
 
-pub(super) fn render_detail_line(
+fn render_detail_line(
     phase: &str,
     event: &str,
     elapsed_s: f64,

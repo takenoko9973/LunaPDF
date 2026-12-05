@@ -48,7 +48,7 @@ PageUp／PageDown、ホイール、パン、自動スクロール、ツールバ
 
 ScrollAreaが確定した実際の可視サイズから上限を計算し、保存offsetと表示アンカーを同じ座標へ更新する。連続表示の矢印スクロールは選択ページの範囲に限定する。
 
-現行実装の確認箇所：[src/app/navigation.rs](../../src/app/navigation.rs) の handle_arrow_navigation、set_page_index、jump_to_single_page_edge、[src/app/document_view.rs](../../src/app/document_view.rs) の central_panel、continuous_view、single_page_view、[src/app/navigation.rs](../../src/app/navigation.rs) の NavigationArrow、ArrowNavigationState、scroll_area_state_id、adjacent_page_index。
+現行実装の確認箇所：[src/app/navigation.rs](../../src/app/navigation.rs) の handle_arrow_navigation、set_page_index、jump_to_single_page_edge、NavigationArrow、ArrowNavigationState、scroll_area_state_id、adjacent_page_index、[src/app/document_view.rs](../../src/app/document_view.rs) の central_panel、continuous_view、single_page_view。
 
 ## 関連テスト
 

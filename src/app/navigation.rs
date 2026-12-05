@@ -189,7 +189,7 @@ pub(super) struct ViewState {
     pub(super) single_wheel: SinglePageWheelState,
     pub(super) autoscroll: Option<AutoscrollState>,
     pub(super) pan_requested_offset: Option<Vec2>,
-    pub(super) render_pixels_per_point_bits: Option<u32>,
+    render_pixels_per_point_bits: Option<u32>,
 }
 
 impl ViewState {
@@ -326,7 +326,7 @@ impl ViewState {
     }
 
     /// 2 つの表示モード間で PDF の中央座標を引き継ぐ。
-    pub(super) fn switch_display_mode(&mut self, mode: DisplayMode) -> bool {
+    fn switch_display_mode(&mut self, mode: DisplayMode) -> bool {
         if self.display_mode == mode {
             return false;
         }
@@ -388,10 +388,10 @@ impl ViewState {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct SinglePageWheelState {
-    pub(super) accumulated_points: f32,
-    pub(super) latched: bool,
-    pub(super) direction: f32,
-    pub(super) last_input_time: Option<f64>,
+    accumulated_points: f32,
+    latched: bool,
+    direction: f32,
+    last_input_time: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -420,7 +420,7 @@ pub(super) fn adjacent_page_index(
 }
 
 /// 1 始まりのユーザーページ番号を既存の 0 始まりページインデックスへ変換する。
-pub(super) fn page_index_from_input(input: &str, page_count: usize) -> Option<usize> {
+fn page_index_from_input(input: &str, page_count: usize) -> Option<usize> {
     let page_number = input.trim().parse::<usize>().ok()?;
     if page_number > page_count {
         return None;
@@ -529,7 +529,7 @@ pub(super) fn single_page_wheel_steps(
     }
 }
 
-pub(super) fn expire_wheel_gesture_after_idle(now: f64, state: &mut SinglePageWheelState) {
+fn expire_wheel_gesture_after_idle(now: f64, state: &mut SinglePageWheelState) {
     let idle = state
         .last_input_time
         .is_some_and(|last| now - last >= WHEEL_GESTURE_IDLE_SECONDS);
@@ -538,7 +538,7 @@ pub(super) fn expire_wheel_gesture_after_idle(now: f64, state: &mut SinglePageWh
     }
 }
 
-pub(super) fn reset_wheel_gesture(state: &mut SinglePageWheelState) {
+fn reset_wheel_gesture(state: &mut SinglePageWheelState) {
     state.accumulated_points = 0.0;
     state.latched = false;
     state.direction = 0.0;
@@ -623,7 +623,7 @@ pub(super) fn update_autoscroll(
     })
 }
 
-pub(super) fn autoscroll_velocity(anchor: Pos2, pointer: Pos2) -> Vec2 {
+fn autoscroll_velocity(anchor: Pos2, pointer: Pos2) -> Vec2 {
     let displacement = pointer - anchor;
     let distance = displacement.length();
     if distance <= AUTOSCROLL_DEAD_ZONE_POINTS {

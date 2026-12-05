@@ -47,7 +47,7 @@ impl TileCache {
     }
 
     #[cfg(debug_assertions)]
-    pub(super) fn get_mut(&mut self, key: &TileCacheKey) -> Option<&mut CachedTile> {
+    fn get_mut(&mut self, key: &TileCacheKey) -> Option<&mut CachedTile> {
         self.by_identity
             .get_mut(&TileRenderIdentity::from_key(*key))?
             .get_mut(&key.spec)
@@ -264,7 +264,7 @@ pub(super) fn single_page_tile_requests(
 }
 
 /// 端の遷移直後に見えるページ領域だけを要求する。
-pub(super) fn transition_tile_requests_for_page(
+fn transition_tile_requests_for_page(
     tab: &DocumentTab,
     page_index: usize,
     bounds: crate::domain::document::PageRect,
@@ -306,7 +306,7 @@ pub(super) fn transition_tile_requests_for_page(
 // 表示範囲に入るタイルの座標と優先度
 // =================================================================
 /// ラスター処理を可視領域とその周囲ちょうど 1 ビューポートに制限する。
-pub(super) fn prioritized_tile_specs(
+fn prioritized_tile_specs(
     grid: TileGrid,
     page_rect: Rect,
     visible_viewport: Rect,
@@ -378,7 +378,7 @@ pub(super) fn tile_specs_intersecting_viewport(
 }
 
 /// 論理ページの端を、ページ内で上限を設けたデバイスピクセル端へ変換する。
-pub(super) fn logical_edge_to_pixel(
+fn logical_edge_to_pixel(
     value: f32,
     page_start: f32,
     logical_extent: f32,
@@ -402,7 +402,7 @@ pub(super) fn logical_edge_to_pixel(
     Some(rounded.clamp(0.0, pixel_extent as f32) as u32)
 }
 
-pub(super) fn tile_priority(tile_rect: Rect, visible_viewport: Rect) -> RenderPriority {
+fn tile_priority(tile_rect: Rect, visible_viewport: Rect) -> RenderPriority {
     if tile_rect.intersects(visible_viewport) {
         return RenderPriority::Visible;
     }
@@ -562,7 +562,7 @@ pub(super) fn paint_page_tiles(
 ///
 /// 中間倍率の部分的なキャッシュは、より現在倍率に近くても遷移の土台にしない。欠けた
 /// 領域が背景へ抜けるため、最後に成立した表示を優先する。
-pub(super) fn closest_provisional_tile_keys(
+fn closest_provisional_tile_keys(
     complete_identity: Option<TileRenderIdentity>,
     cached_keys: impl Iterator<Item = TileCacheKey>,
 ) -> Vec<TileCacheKey> {

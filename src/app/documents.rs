@@ -197,6 +197,7 @@ impl DocumentTab {
         self.invalidate_text_snapshots();
         self.invalidate_annotation_pages();
         self.tile_state.cache.clear();
+        self.tile_state.last_complete_tile_identities.clear();
         self.continuous_layout = ContinuousLayoutCache::default();
         self.thumbnail_generation = self.thumbnail_generation.wrapping_add(1);
         self.pending_thumbnails.clear();
@@ -754,7 +755,6 @@ impl DocumentTileState {
     // タイル要求の無効化と取消
     // =================================================================
     fn invalidate(&mut self, service: Option<&DocumentService>) -> usize {
-        self.fit_render_deadline = None;
         self.generation = self.generation.wrapping_add(1);
         self.cancel_requests(service)
     }
@@ -774,6 +774,7 @@ impl DocumentTileState {
         self.pending.clear();
         self.wanted.clear();
         self.visible.clear();
+        self.fit_render_deadline = None;
     }
 
     // =================================================================

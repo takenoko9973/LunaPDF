@@ -239,15 +239,14 @@ impl PrototypeApp {
             return;
         }
         if self.close_flow.close_confirmation.is_some()
+            || self.close_flow.session_close_failure.is_some()
             || self.close_waits_for_document_operations()
         {
             return;
         }
-        if self.close_flow.window_close_pending && self.close_flow.session_close_failure.is_none() {
+        if self.close_flow.window_close_pending {
             self.prompt_next_window_document(context);
-        }
-        // ウィンドウの終了処理が確認を開いたときは、全タブを閉じる処理を待たせる。
-        if self.close_flow.close_all_pending && self.close_flow.close_confirmation.is_none() {
+        } else if self.close_flow.close_all_pending {
             self.prompt_next_close_all_document();
         }
     }
@@ -277,6 +276,12 @@ impl PrototypeApp {
             return;
         }
         self.close_flow.window_close_pending = true;
+        self.close_flow.close_all_pending = false;
+        if let Some(confirmation) = &mut self.close_flow.close_confirmation
+            && confirmation.scope == CloseScope::AllTabs
+        {
+            confirmation.scope = CloseScope::Window;
+        }
         if self.close_flow.close_confirmation.is_none() {
             self.prompt_next_window_document(context);
         }
@@ -380,7 +385,7 @@ impl PrototypeApp {
         }
     }
 
-    fn apply_session_close_decision(
+    pub(super) fn apply_session_close_decision(
         &mut self,
         decision: SessionCloseDecision,
         message: String,
