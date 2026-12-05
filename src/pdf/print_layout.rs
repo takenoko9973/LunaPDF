@@ -95,18 +95,16 @@ impl PrintLayout {
     ) -> Option<Self> {
         // プリンターの能力値とページボックスは OS/PDF の境界をまたぐため、ここで
         // 物理的に無効な値をすべて拒否し、後段の GDI で曖昧なスケーリングを避ける。
-        if printable_width == 0
-            || printable_height == 0
-            || !bounds.width().is_finite()
-            || !bounds.height().is_finite()
-            || bounds.width() <= 0.0
-            || bounds.height() <= 0.0
-        {
+        if printable_width == 0 || printable_height == 0 {
             return None;
         }
-        let mut scale = (printable_width as f32 / bounds.width())
-            .min(printable_height as f32 / bounds.height());
-        if !scale.is_finite() || scale <= 0.0 {
+        let width = bounds.width();
+        let height = bounds.height();
+        if ![width, height].into_iter().all(is_positive_finite) {
+            return None;
+        }
+        let mut scale = (printable_width as f32 / width).min(printable_height as f32 / height);
+        if !is_positive_finite(scale) {
             return None;
         }
 
@@ -282,17 +280,19 @@ fn candidate_is_better(
     candidate_key < best_key
 }
 
+fn is_positive_finite(value: f32) -> bool {
+    value.is_finite() && value > 0.0
+}
+
 fn rotated_bounds(bounds: PageRect, rotation: PdfRotation) -> Option<PageRect> {
-    if !bounds.width().is_finite()
-        || !bounds.height().is_finite()
-        || bounds.width() <= 0.0
-        || bounds.height() <= 0.0
-    {
+    let width = bounds.width();
+    let height = bounds.height();
+    if ![width, height].into_iter().all(is_positive_finite) {
         return None;
     }
     let (width, height) = match rotation {
         PdfRotation::None => return Some(bounds),
-        PdfRotation::Clockwise90 | PdfRotation::Clockwise270 => (bounds.height(), bounds.width()),
+        PdfRotation::Clockwise90 | PdfRotation::Clockwise270 => (height, width),
     };
     Some(PageRect {
         x0: 0.0,

@@ -117,9 +117,7 @@ impl PrototypeApp {
                             self.annotation_editor = None;
                         }
                         let restart_search = self.active_index() == Some(index)
-                            && self.close_confirmation.is_none()
-                            && !self.window_close_pending
-                            && !self.close_all_pending
+                            && !self.close_flow_active()
                             && !self.documents[index].search.query.trim().is_empty();
                         let tab = &mut self.documents[index];
                         if external_reload {
@@ -196,7 +194,7 @@ impl PrototypeApp {
                         let original = self.tabs.tabs()[index].path().to_path_buf();
                         // 先に別名版を新規タブとして残す。外部版の reload が失敗しても、
                         // 成功した編集版の到達可能性を失ってはならない。
-                        saved_as_paths.push(path.clone());
+                        saved_as_paths.push(path);
                         self.documents[index].reload_in_flight =
                             self.documents[index].send(DocumentCommand::Reload(original));
                         if self.documents[index].reload_in_flight {
@@ -797,25 +795,7 @@ impl PrototypeApp {
                 self.finish_session_restore(false);
             }
         }
-        if self.window_close_pending
-            && self.close_confirmation.is_none()
-            && self.session_close_failure.is_none()
-            && !self
-                .documents
-                .iter()
-                .any(|document| document.is_saving() || document.is_printing())
-        {
-            self.prompt_next_window_document(context);
-        }
-        if self.close_all_pending
-            && self.close_confirmation.is_none()
-            && !self
-                .documents
-                .iter()
-                .any(|document| document.is_saving() || document.is_printing())
-        {
-            self.prompt_next_close_all_document();
-        }
+        self.resume_pending_closes(context);
     }
 
     pub(super) fn receive_render_failure(&mut self, index: usize, request: TileRequest) {
@@ -824,17 +804,20 @@ impl PrototypeApp {
         let document_id = self.documents[index].document_id;
         let key = TileCacheKey::from_request(document_id, &request);
         let tab = &mut self.documents[index];
-        let matches_pending = tab.pending_tiles.get(&key).is_some_and(|pending| {
-            pending.page_index == request.page_index
-                && pending.zoom.to_bits() == request.zoom.to_bits()
-                && pending.pixels_per_point.to_bits() == request.pixels_per_point.to_bits()
-                && pending.scale.to_bits() == request.scale.to_bits()
-                && pending.generation == request.generation
-                && pending.expected_revision == request.expected_revision
-                && pending.spec == request.spec
-                && pending.priority == request.priority
-        });
-        if !matches_pending {
+        let Some(pending) = tab.pending_tiles.get(&key) else {
+            return;
+        };
+        // キャッシュキーが同じでも、古い世代や優先度変更前の失敗は現在の要求に適用しない。
+        let same_attempt = (
+            pending.generation,
+            pending.priority,
+            pending.scale.to_bits(),
+        ) == (
+            request.generation,
+            request.priority,
+            request.scale.to_bits(),
+        );
+        if TileCacheKey::from_request(document_id, pending) != key || !same_attempt {
             return;
         }
         tab.pending_tiles.remove(&key);

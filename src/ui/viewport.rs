@@ -22,17 +22,9 @@ use crate::ui::annotation_editor::{
 
 #[derive(Default)]
 pub(crate) struct PageViewport {
-    drag_page: Option<usize>,
-    drag_start: Option<PagePoint>,
-    drag_current: Option<PagePoint>,
-    drag_origin_screen: Option<Pos2>,
-    drag_active: bool,
+    primary_interaction: PrimaryInteraction,
     context_page: Option<usize>,
     context_target: Option<AnnotationContextTarget>,
-    primary_press: Option<PrimaryPressSource>,
-    link_press: Option<LinkPress>,
-    clear_selection_on_click: bool,
-    blank_pan: Option<BlankPanState>,
 }
 
 #[derive(Default)]
@@ -55,29 +47,88 @@ pub(crate) enum PageCursorTarget {
     Background,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PrimaryPressSource {
-    Page(usize),
-    Background,
+#[derive(Default)]
+enum PrimaryInteraction {
+    #[default]
+    Idle,
+    Page {
+        page_index: usize,
+        press: PagePrimaryPress,
+        clear_selection_on_click: bool,
+    },
+    Background {
+        pan: BlankPanState,
+        clear_selection_on_click: bool,
+    },
 }
 
-struct LinkPress {
-    link: PageLink,
-    origin: Pos2,
+enum PagePrimaryPress {
+    TextSelection(TextSelectionDrag),
+    BlankPan(BlankPanState),
+    Link { link: PageLink, origin: Pos2 },
+    Other,
+}
+
+#[derive(Clone, Copy)]
+enum TextSelectionDrag {
+    Pending {
+        start: PagePoint,
+        origin: Pos2,
+    },
+    Active {
+        start: PagePoint,
+        current: Option<PagePoint>,
+    },
+}
+
+impl TextSelectionDrag {
+    fn update(
+        &mut self,
+        position: Option<Pos2>,
+        threshold: f32,
+        current_glyph: impl FnOnce() -> Option<PagePoint>,
+    ) {
+        let start = match *self {
+            Self::Active { start, .. } => start,
+            Self::Pending { start, origin }
+                if position.is_some_and(|pos| {
+                    selection_drag_exceeds_threshold(origin, pos, threshold)
+                }) =>
+            {
+                start
+            }
+            Self::Pending { .. } => return,
+        };
+        *self = Self::Active {
+            start,
+            current: current_glyph(),
+        };
+    }
+}
+
+impl PrimaryInteraction {
+    fn suppresses_page_hover(&self) -> bool {
+        matches!(
+            self,
+            Self::Page {
+                press: PagePrimaryPress::TextSelection(TextSelectionDrag::Active { .. })
+                    | PagePrimaryPress::BlankPan(_),
+                ..
+            } | Self::Background { .. }
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 struct BlankPanState {
-    source: PrimaryPressSource,
     origin: Pos2,
     last_position: Pos2,
     active: bool,
 }
 
 impl BlankPanState {
-    fn new(source: PrimaryPressSource, origin: Pos2) -> Self {
+    fn new(origin: Pos2) -> Self {
         Self {
-            source,
             origin,
             last_position: origin,
             active: false,
@@ -321,6 +372,8 @@ impl PageViewport {
         });
         let secondary_released_here =
             secondary_released && secondary_position.is_some_and(contains_pointer);
+        let page_click_allowed = !suppress_annotation_hover && !popup_was_open;
+        let primary_click_allowed = page_click_allowed && !secondary_released_here;
         if secondary_released_here {
             let selection_available = response_hit.is_some_and(PagePointHit::inside_selection);
             let annotation_hits =
@@ -364,12 +417,11 @@ impl PageViewport {
                 &origin_hit
             };
             // 同じ位置で注釈ツールチップも出せる場合は、その判定結果を共有する。
-            let needs_annotation_details = response_position == Some(origin)
-                && !suppress_annotation_hover
-                && !popup_was_open
+            let can_hover_annotation = primary_click_allowed
                 && !pointer_dragging
-                && !secondary_released_here
                 && pointer_hit.as_ref().is_none_or(|hit| hit.link.is_none());
+            let needs_annotation_details =
+                can_hover_annotation && response_position == Some(origin);
             let press_kind = hit.press_kind(
                 page_tolerance,
                 text_snapshot,
@@ -377,95 +429,98 @@ impl PageViewport {
                 needs_annotation_details,
             );
 
-            self.primary_press = Some(PrimaryPressSource::Page(page_index));
-            self.link_press = hit
-                .link
-                .filter(|_| !suppress_annotation_hover && !popup_was_open)
-                .map(|link| LinkPress {
-                    link: link.clone(),
-                    origin,
-                });
-            self.clear_selection_on_click = selection.is_some() && !hit.inside_selection();
-            self.blank_pan = match press_kind {
-                PagePressKind::Blank => Some(BlankPanState::new(
-                    PrimaryPressSource::Page(page_index),
-                    origin,
-                )),
-                PagePressKind::Text(_)
-                | PagePressKind::Selection
-                | PagePressKind::Link
-                | PagePressKind::Annotation
-                | PagePressKind::OtherInteractive
-                | PagePressKind::Unavailable => None,
+            let press = match press_kind {
+                PagePressKind::Text(start) => {
+                    PagePrimaryPress::TextSelection(TextSelectionDrag::Pending { start, origin })
+                }
+                PagePressKind::Blank => PagePrimaryPress::BlankPan(BlankPanState::new(origin)),
+                PagePressKind::Link if page_click_allowed => {
+                    let link = hit.link.expect("リンクの押下にはリンクのヒットが必要");
+                    PagePrimaryPress::Link {
+                        link: link.clone(),
+                        origin,
+                    }
+                }
+                _ => PagePrimaryPress::Other,
             };
-            self.drag_start = match press_kind {
-                PagePressKind::Text(start) => Some(start),
-                PagePressKind::Blank
-                | PagePressKind::Selection
-                | PagePressKind::Link
-                | PagePressKind::Annotation
-                | PagePressKind::OtherInteractive
-                | PagePressKind::Unavailable => None,
+            self.primary_interaction = PrimaryInteraction::Page {
+                page_index,
+                press,
+                clear_selection_on_click: selection.is_some() && !hit.inside_selection(),
             };
-            self.drag_page = self.drag_start.map(|_| page_index);
-            self.drag_current = self.drag_start;
-            self.drag_origin_screen = self.drag_start.map(|_| origin);
-            self.drag_active = false;
         }
 
-        let owns_primary_press = self.primary_press == Some(PrimaryPressSource::Page(page_index));
-        if self.drag_page == Some(page_index)
-            && let (Some(origin), Some(position)) = (self.drag_origin_screen, pointer_position)
+        if let PrimaryInteraction::Page {
+            page_index: owner,
+            press,
+            clear_selection_on_click,
+        } = &mut self.primary_interaction
+            && *owner == page_index
         {
-            self.drag_active |= selection_drag_exceeds_threshold(origin, position, drag_threshold);
-        }
-        if self.drag_active && self.drag_page == Some(page_index) {
-            self.drag_current = response
-                .interact_pointer_pos()
-                .or(pointer_position)
-                .map(|position| page_point_from_screen(position, screen_rect, bounds))
-                .and_then(|point| {
-                    text_snapshot.and_then(|snapshot| snap_to_glyph(&snapshot.glyphs, point))
-                });
-        }
-        if let Some(pan) = self
-            .blank_pan
-            .as_mut()
-            .filter(|pan| pan.source == PrimaryPressSource::Page(page_index))
-            && let Some(position) = pointer_position
-        {
-            interaction.pan_delta = update_blank_pan(pan, position, drag_threshold);
-        }
-
-        self.paint_drag_preview(ui, screen_rect, page_index, bounds, text_snapshot);
-
-        if let Some(released_at) = primary_released_at.filter(|_| owns_primary_press) {
-            let pan_was_active = self.blank_pan.is_some_and(|pan| pan.active);
-            let completed = self.drag_active.then(|| {
-                self.drag_start
-                    .zip(self.drag_current)
-                    .map(|(start, end)| (page_index, start, end))
-            });
-            interaction.clear_selection =
-                self.clear_selection_on_click && !self.drag_active && !pan_was_active;
-            if response.clicked_by(PointerButton::Primary)
-                && !suppress_annotation_hover
-                && !popup_was_open
-                && !secondary_released_here
-                && !self.drag_active
-                && !pan_was_active
-                && let Some(press) = self.link_press.take()
-                && !selection_drag_exceeds_threshold(press.origin, released_at, drag_threshold)
-                && contains_pointer(released_at)
-                && known_hit_at(released_at).map_or_else(
-                    || text_snapshot.and_then(|text| text.link_at(page_point_at(released_at))),
-                    |hit| hit.link,
-                ) == Some(&press.link)
-            {
-                interaction.clicked_link = Some(press.link.target);
+            match press {
+                PagePrimaryPress::TextSelection(drag) => {
+                    drag.update(pointer_position, drag_threshold, || {
+                        response
+                            .interact_pointer_pos()
+                            .or(pointer_position)
+                            .map(page_point_at)
+                            .and_then(|point| {
+                                text_snapshot.and_then(|text| snap_to_glyph(&text.glyphs, point))
+                            })
+                    });
+                    if let (
+                        TextSelectionDrag::Active {
+                            start,
+                            current: Some(current),
+                        },
+                        Some(text),
+                    ) = (*drag, text_snapshot)
+                    {
+                        Self::paint_drag_preview(ui, screen_rect, bounds, text, start, current);
+                    }
+                }
+                PagePrimaryPress::BlankPan(pan) => {
+                    if let Some(position) = pointer_position {
+                        interaction.pan_delta = update_blank_pan(pan, position, drag_threshold);
+                    }
+                }
+                PagePrimaryPress::Link { .. } | PagePrimaryPress::Other => {}
             }
-            self.cancel_primary_interaction();
-            interaction.completed_drag = completed.flatten();
+
+            if let Some(released_at) = primary_released_at {
+                match press {
+                    PagePrimaryPress::TextSelection(TextSelectionDrag::Active {
+                        start,
+                        current,
+                    }) => {
+                        interaction.completed_drag = current.map(|end| (page_index, *start, end));
+                    }
+                    PagePrimaryPress::BlankPan(pan) if pan.active => {}
+                    PagePrimaryPress::Link { link, origin } => {
+                        interaction.clear_selection = *clear_selection_on_click;
+                        let is_click = response.clicked_by(PointerButton::Primary)
+                            && !selection_drag_exceeds_threshold(
+                                *origin,
+                                released_at,
+                                drag_threshold,
+                            );
+                        if primary_click_allowed && is_click && contains_pointer(released_at) {
+                            let released_link = known_hit_at(released_at).map_or_else(
+                                || {
+                                    text_snapshot
+                                        .and_then(|text| text.link_at(page_point_at(released_at)))
+                                },
+                                |hit| hit.link,
+                            );
+                            if released_link == Some(&*link) {
+                                interaction.clicked_link = Some(link.target.clone());
+                            }
+                        }
+                    }
+                    _ => interaction.clear_selection = *clear_selection_on_click,
+                }
+                self.cancel_primary_interaction();
+            }
         }
         if self.context_page == Some(page_index)
             && let Some(target) = &self.context_target
@@ -481,7 +536,7 @@ impl PageViewport {
         let context_menu_open = popup_was_open || Popup::is_any_open(ui.ctx());
         let hover_allowed = page_hover_is_allowed(
             suppress_annotation_hover,
-            self.drag_active || self.blank_pan.is_some() || pointer_dragging,
+            self.primary_interaction.suppresses_page_hover() || pointer_dragging,
             context_menu_open,
         );
         if let Some(link) = pointer_hit
@@ -548,44 +603,42 @@ impl PageViewport {
                     input.pointer.press_origin(),
                 )
             });
-        let origin = press_origin.or(pointer_position);
-        let starts_on_background = origin.is_some_and(|position| {
+        let contains_background = |position| {
             view_rect.contains(position)
                 && page_rects.iter().all(|rect| !rect.contains(position))
                 && excluded_rects.iter().all(|rect| !rect.contains(position))
                 && ui.ctx().layer_id_at(position) == Some(ui.layer_id())
-        });
-        if primary_pressed && self.primary_press.is_none() && starts_on_background {
-            let origin = origin.expect("the checked background press has an origin");
-            self.primary_press = Some(PrimaryPressSource::Background);
-            self.clear_selection_on_click = selection_present;
-            self.blank_pan = Some(BlankPanState::new(PrimaryPressSource::Background, origin));
+        };
+        if primary_pressed
+            && matches!(self.primary_interaction, PrimaryInteraction::Idle)
+            && let Some(origin) = press_origin
+                .or(pointer_position)
+                .filter(|pos| contains_background(*pos))
+        {
+            self.primary_interaction = PrimaryInteraction::Background {
+                pan: BlankPanState::new(origin),
+                clear_selection_on_click: selection_present,
+            };
         }
 
         let drag_threshold = ui
             .ctx()
             .options(|options| options.input_options.max_click_dist);
-        if let Some(pan) = self
-            .blank_pan
-            .as_mut()
-            .filter(|pan| pan.source == PrimaryPressSource::Background)
-            && let Some(position) = pointer_position
+        if let PrimaryInteraction::Background {
+            pan,
+            clear_selection_on_click,
+        } = &mut self.primary_interaction
         {
-            interaction.pan_delta = update_blank_pan(pan, position, drag_threshold);
+            if let Some(position) = pointer_position {
+                interaction.pan_delta = update_blank_pan(pan, position, drag_threshold);
+            }
+            if primary_released {
+                interaction.clear_selection = *clear_selection_on_click && !pan.active;
+                self.cancel_primary_interaction();
+            }
         }
 
-        if primary_released && self.primary_press == Some(PrimaryPressSource::Background) {
-            let pan_was_active = self.blank_pan.is_some_and(|pan| pan.active);
-            interaction.clear_selection = self.clear_selection_on_click && !pan_was_active;
-            self.cancel_primary_interaction();
-        }
-
-        if pointer_position.is_some_and(|position| {
-            view_rect.contains(position)
-                && page_rects.iter().all(|rect| !rect.contains(position))
-                && excluded_rects.iter().all(|rect| !rect.contains(position))
-                && ui.ctx().layer_id_at(position) == Some(ui.layer_id())
-        }) {
+        if pointer_position.is_some_and(contains_background) {
             interaction.cursor_target = Some(PageCursorTarget::Background);
         }
         interaction
@@ -593,46 +646,37 @@ impl PageViewport {
 
     /// 共有ビューポートが現在プライマリボタンのジェスチャーを所有しているか報告する。
     pub(crate) fn primary_interaction_in_progress(&self) -> bool {
-        self.primary_press.is_some()
+        !matches!(self.primary_interaction, PrimaryInteraction::Idle)
     }
 
     /// 空白ページのパンがドラッグしきい値を越えたか報告する。
     pub(crate) fn blank_pan_in_progress(&self) -> bool {
-        self.blank_pan.is_some_and(|pan| pan.active)
+        match &self.primary_interaction {
+            PrimaryInteraction::Page {
+                press: PagePrimaryPress::BlankPan(pan),
+                ..
+            }
+            | PrimaryInteraction::Background { pan, .. } => pan.active,
+            _ => false,
+        }
     }
 
     /// 選択やスクロール位置を変更せず、ページが所有するプライマリ入力をキャンセルする。
     pub(crate) fn cancel_primary_interaction(&mut self) {
-        self.drag_page = None;
-        self.drag_start = None;
-        self.drag_current = None;
-        self.drag_origin_screen = None;
-        self.drag_active = false;
-        self.primary_press = None;
-        self.link_press = None;
-        self.clear_selection_on_click = false;
-        self.blank_pan = None;
+        self.primary_interaction = PrimaryInteraction::Idle;
     }
 
     // =================================================================
     // ドラッグ選択範囲の描画
     // =================================================================
     fn paint_drag_preview(
-        &self,
         ui: &Ui,
         screen_rect: Rect,
-        page_index: usize,
         bounds: PageRect,
-        text_snapshot: Option<&TextPageSnapshot>,
+        text_snapshot: &TextPageSnapshot,
+        start: PagePoint,
+        current: PagePoint,
     ) {
-        if !self.drag_active || self.drag_page != Some(page_index) {
-            return;
-        }
-        let (Some(start), Some(current), Some(text_snapshot)) =
-            (self.drag_start, self.drag_current, text_snapshot)
-        else {
-            return;
-        };
         let Some(selected) = selected_glyphs(&text_snapshot.glyphs, start, current) else {
             return;
         };
@@ -1640,34 +1684,38 @@ mod tests {
 
     #[test]
     fn cancelling_primary_interaction_removes_pan_and_selection_drag_state() {
-        let mut viewport = PageViewport {
-            drag_page: Some(0),
-            drag_start: Some(PagePoint::new(1.0, 2.0)),
-            drag_current: Some(PagePoint::new(3.0, 4.0)),
-            drag_origin_screen: Some(Pos2::new(10.0, 20.0)),
-            drag_active: true,
-            primary_press: Some(PrimaryPressSource::Page(0)),
-            clear_selection_on_click: true,
-            blank_pan: Some(BlankPanState {
-                source: PrimaryPressSource::Page(0),
+        let presses = [
+            PagePrimaryPress::TextSelection(TextSelectionDrag::Active {
+                start: PagePoint::new(1.0, 2.0),
+                current: Some(PagePoint::new(3.0, 4.0)),
+            }),
+            PagePrimaryPress::BlankPan(BlankPanState {
                 origin: Pos2::new(10.0, 20.0),
                 last_position: Pos2::new(30.0, 40.0),
                 active: true,
             }),
-            ..Default::default()
-        };
+        ];
+        for press in presses {
+            let mut viewport = PageViewport {
+                primary_interaction: PrimaryInteraction::Page {
+                    page_index: 0,
+                    press,
+                    clear_selection_on_click: true,
+                },
+                ..Default::default()
+            };
 
-        viewport.cancel_primary_interaction();
+            viewport.cancel_primary_interaction();
 
-        assert!(!viewport.primary_interaction_in_progress());
-        assert!(!viewport.blank_pan_in_progress());
-        assert_eq!(viewport.drag_page, None);
-        assert!(!viewport.drag_active);
+            assert!(!viewport.primary_interaction_in_progress());
+            assert!(!viewport.blank_pan_in_progress());
+            assert!(!viewport.primary_interaction.suppresses_page_hover());
+        }
     }
 
     #[test]
     fn blank_pan_waits_for_threshold_then_reports_two_axis_pointer_delta() {
-        let mut pan = BlankPanState::new(PrimaryPressSource::Page(0), Pos2::new(100.0, 100.0));
+        let mut pan = BlankPanState::new(Pos2::new(100.0, 100.0));
 
         assert_eq!(
             update_blank_pan(&mut pan, Pos2::new(104.0, 103.0), 6.0),
@@ -1834,7 +1882,14 @@ mod tests {
             )
             .is_none()
         );
-        assert_eq!(viewport.drag_page, Some(0));
+        assert!(matches!(
+            viewport.primary_interaction,
+            PrimaryInteraction::Page {
+                page_index: 0,
+                press: PagePrimaryPress::TextSelection(_),
+                ..
+            }
+        ));
         assert!(
             selection_frame(
                 &context,
@@ -1866,8 +1921,14 @@ mod tests {
             )
             .is_none()
         );
-        assert_eq!(viewport.drag_page, Some(0));
-        assert_eq!(viewport.drag_origin_screen, Some(pressed));
+        assert!(matches!(
+            viewport.primary_interaction,
+            PrimaryInteraction::Page {
+                page_index: 0,
+                press: PagePrimaryPress::TextSelection(TextSelectionDrag::Pending { origin, .. }),
+                ..
+            } if origin == pressed
+        ));
         assert!(jittered.distance(pressed) < TEST_POINTER_CLICK_THRESHOLD);
         assert!(
             selection_frame(
@@ -1938,8 +1999,14 @@ mod tests {
             )
             .is_none()
         );
-        assert_eq!(viewport.drag_page, Some(0));
-        assert_eq!(viewport.drag_origin_screen, Some(pressed));
+        assert!(matches!(
+            viewport.primary_interaction,
+            PrimaryInteraction::Page {
+                page_index: 0,
+                press: PagePrimaryPress::TextSelection(TextSelectionDrag::Pending { origin, .. }),
+                ..
+            } if origin == pressed
+        ));
         assert!(dragged.distance(pressed) > TEST_POINTER_CLICK_THRESHOLD);
         assert!(
             selection_frame(
@@ -1949,7 +2016,13 @@ mod tests {
             )
             .is_none()
         );
-        assert!(viewport.drag_active);
+        assert!(matches!(
+            viewport.primary_interaction,
+            PrimaryInteraction::Page {
+                press: PagePrimaryPress::TextSelection(TextSelectionDrag::Active { .. }),
+                ..
+            }
+        ));
         let completed = selection_frame(
             &context,
             &mut viewport,
@@ -2096,7 +2169,13 @@ mod tests {
         );
 
         assert!(released.completed_drag.is_none());
-        assert_eq!(viewport.drag_page, None);
+        assert!(!matches!(
+            viewport.primary_interaction,
+            PrimaryInteraction::Page {
+                press: PagePrimaryPress::TextSelection(_),
+                ..
+            }
+        ));
         assert_eq!(viewport.context_page, Some(0));
         assert_eq!(
             viewport

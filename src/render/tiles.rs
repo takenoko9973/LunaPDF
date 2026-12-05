@@ -88,14 +88,14 @@ fn scaled_extent(start: f32, end: f32, scale: f32) -> Option<u32> {
     // ここでは749に切り上げられるが、MuPDFでは748に丸められる。
     let first_pixel = (start * scale + MUPDF_RECT_ROUNDING_EPSILON).floor();
     let last_pixel = (end * scale - MUPDF_RECT_ROUNDING_EPSILON).ceil();
+    if ![first_pixel, last_pixel].into_iter().all(f32::is_finite) {
+        return None;
+    }
+    if first_pixel < i32::MIN as f32 || last_pixel > i32::MAX as f32 {
+        return None;
+    }
     let extent = last_pixel - first_pixel;
-    if !first_pixel.is_finite()
-        || !last_pixel.is_finite()
-        || first_pixel < i32::MIN as f32
-        || last_pixel > i32::MAX as f32
-        || extent <= 0.0
-        || extent > u32::MAX as f32
-    {
+    if extent <= 0.0 || extent > u32::MAX as f32 {
         return None;
     }
     Some(extent as u32)

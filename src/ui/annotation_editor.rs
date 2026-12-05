@@ -155,23 +155,25 @@ impl AnnotationEditorState {
         self.buffer != self.original || self.custom_color_draft.is_some()
     }
 
-    fn buffer_is_dirty(&self) -> bool {
-        self.buffer != self.original
+    fn accepts_changes(&self) -> bool {
+        !self.stale && !self.mutation_in_flight
     }
 
     pub(crate) fn can_save(&self) -> bool {
+        if !self.accepts_changes() || self.custom_color_draft.is_some() {
+            return false;
+        }
+        if self.buffer == self.original {
+            return false;
+        }
+
         let contents_allowed =
             self.buffer.contents == self.original.contents || self.can_edit_contents;
         let color_allowed = self.buffer.color == self.original.color
             || (self.can_edit_color && self.buffer.color.is_some());
         // 編集可能と読み取り専用が混在する注釈は、変更したすべてのフィールドが許可される
         // 場合にだけ保存する。変更を1つ黙って破棄することは禁止する。
-        !self.stale
-            && !self.mutation_in_flight
-            && self.custom_color_draft.is_none()
-            && self.buffer_is_dirty()
-            && contents_allowed
-            && color_allowed
+        contents_allowed && color_allowed
     }
 
     /// ユーザーが実際に変更したフィールドから、リビジョンに紐付く最小パッチを構築する。
@@ -462,10 +464,8 @@ pub(crate) fn show_annotation_editor(
                     )
                     .show(ui, |ui| {
                         ui.label("コメント／メモ");
-                        let contents_enabled = editing_enabled
-                            && state.can_edit_contents
-                            && !state.stale
-                            && !state.mutation_in_flight;
+                        let contents_enabled =
+                            editing_enabled && state.can_edit_contents && state.accepts_changes();
                         // 既存フォーカスへ届く入力は `add_enabled(false, TextEdit)` だけでは
                         // 保持されることがある。外部再読み込み中は作業コピーにだけ渡し、
                         // 状態バッファへ書き戻さないことで同フレームの変更を遮断する。
@@ -510,10 +510,7 @@ pub(crate) fn show_annotation_editor(
                         ui.separator();
                         if ui
                             .add_enabled(
-                                editing_enabled
-                                    && state.can_delete
-                                    && !state.stale
-                                    && !state.mutation_in_flight,
+                                editing_enabled && state.can_delete && state.accepts_changes(),
                                 Button::new("注釈を削除"),
                             )
                             .clicked()
@@ -544,8 +541,7 @@ fn color_menu(
     recent_annotation_colors: &mut Vec<[u8; 3]>,
     editing_enabled: bool,
 ) {
-    let enabled =
-        editing_enabled && state.can_edit_color && !state.stale && !state.mutation_in_flight;
+    let enabled = editing_enabled && state.can_edit_color && state.accepts_changes();
     // 権限またはリビジョン状態が変わった後は下書きを適用できないため、
     // 古い変更をピッカーから通さずに破棄する。
     if !enabled {

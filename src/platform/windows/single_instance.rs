@@ -2,7 +2,7 @@ use std::env;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
@@ -14,11 +14,11 @@ use interprocess::local_socket::{GenericNamespaced, ListenerOptions, prelude::*}
 use interprocess::os::windows::local_socket::ListenerOptionsExt;
 use interprocess::os::windows::security_descriptor::SecurityDescriptor;
 use widestring::{U16CStr, U16CString};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
-    EqualSid, GetTokenInformation, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
-    TokenRestrictedSids, TokenUser,
+    EqualSid, GetTokenInformation, SID_AND_ATTRIBUTES, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS,
+    TOKEN_QUERY, TOKEN_USER, TokenRestrictedSids, TokenUser,
 };
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 use windows_sys::Win32::System::Threading::{
@@ -202,7 +202,8 @@ fn current_user_pipe_security_descriptor() -> Result<SecurityDescriptor> {
 
 fn sid_text(sid: *mut core::ffi::c_void) -> io::Result<String> {
     let mut string_sid = std::ptr::null_mut();
-    // SAFETY: sidは有効なTOKEN_USERバッファを指し、string_sidはAPIが初期化できる。
+    // SAFETY: sid は呼び出し元が保持するトークン情報バッファ内の有効な SID を指し、
+    // string_sid は API の出力先である。
     if unsafe { ConvertSidToStringSidW(sid, &mut string_sid) } == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -222,14 +223,13 @@ fn token_user_for_process(process_id: u32) -> io::Result<Vec<usize>> {
 
 fn restricted_sid_texts_for_process(process_id: u32) -> io::Result<Vec<String>> {
     let buffer = token_information_for_process(process_id, TokenRestrictedSids)?;
-    // SAFETY: token_information_for_processがTokenRestrictedSidsで初期化したバッファの
-    // 先頭にTOKEN_GROUPSがあり、usize配列により必要なアライメントも保つ。
-    let groups = unsafe { &*buffer.as_ptr().cast::<TOKEN_GROUPS>() };
-    let group_count = groups.GroupCount as usize;
-    let group_bytes = size_of::<windows_sys::Win32::Security::SID_AND_ATTRIBUTES>()
+    // Windows では TOKEN_GROUPS 先頭の DWORD が先頭の usize の下位 32 ビットに入る。
+    let group_count = buffer[0] as u32 as usize;
+    let group_bytes = size_of::<SID_AND_ATTRIBUTES>()
         .checked_mul(group_count)
         .ok_or_else(|| invalid_request("Windows restricted SID count is too large"))?;
-    let required_bytes = std::mem::offset_of!(TOKEN_GROUPS, Groups)
+    let groups_offset = std::mem::offset_of!(TOKEN_GROUPS, Groups);
+    let required_bytes = groups_offset
         .checked_add(group_bytes)
         .ok_or_else(|| invalid_request("Windows restricted SID buffer size overflow"))?;
     if required_bytes > std::mem::size_of_val(buffer.as_slice()) {
@@ -237,8 +237,15 @@ fn restricted_sid_texts_for_process(process_id: u32) -> io::Result<Vec<String>> 
             "Windows restricted SID buffer is truncated",
         ));
     }
-    // SAFETY: 上でGroupCountに対応する領域がバッファ内に収まることを確認した。
-    let groups = unsafe { std::slice::from_raw_parts(groups.Groups.as_ptr(), group_count) };
+    // SAFETY: API が初期化した配列は groups_offset から始まり、usize 配列がアラインメントを
+    // 保つ。範囲はバッファ内に収まり、ポインターはバッファ全体から取得する。
+    let groups = unsafe {
+        let first_group = buffer
+            .as_ptr()
+            .byte_add(groups_offset)
+            .cast::<SID_AND_ATTRIBUTES>();
+        std::slice::from_raw_parts(first_group, group_count)
+    };
     groups.iter().map(|group| sid_text(group.Sid)).collect()
 }
 
@@ -246,21 +253,29 @@ fn token_information_for_process(
     process_id: u32,
     information_class: TOKEN_INFORMATION_CLASS,
 ) -> io::Result<Vec<usize>> {
-    // SAFETY: PIDはOSから取得した値で、継承しない照会専用ハンドルだけを要求する。
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
-    let process = OwnedHandle::new(process)?;
-    let mut token = std::ptr::null_mut();
-    // SAFETY: processは有効なプロセスハンドルで、tokenはAPIが書き込める領域を指す。
-    if unsafe { OpenProcessToken(process.get(), TOKEN_QUERY, &mut token) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let token = OwnedHandle::new(token)?;
+    // SAFETY: OpenProcess は照会用ハンドルを取得し、成功時にその所有権を渡す。
+    let process = unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id);
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        OwnedHandle::from_raw_handle(handle)
+    };
+    // SAFETY: process は有効なハンドルで、出力先は書き込み可能。OpenProcessToken が
+    // 成功すると、有効なトークンハンドルの所有権を受け取る。
+    let token = unsafe {
+        let mut handle = std::ptr::null_mut();
+        if OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut handle) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        OwnedHandle::from_raw_handle(handle)
+    };
 
     let mut required_bytes = 0u32;
     // SAFETY: 最初の呼び出しは必要サイズの照会で、NULLバッファと長さ0を指定する。
     unsafe {
         GetTokenInformation(
-            token.get(),
+            token.as_raw_handle(),
             information_class,
             std::ptr::null_mut(),
             0,
@@ -278,7 +293,7 @@ fn token_information_for_process(
     // SAFETY: bufferはrequired_bytes以上でusize境界に整列し、APIの出力先として有効。
     if unsafe {
         GetTokenInformation(
-            token.get(),
+            token.as_raw_handle(),
             information_class,
             buffer.as_mut_ptr().cast(),
             buffer_bytes,
@@ -295,30 +310,6 @@ fn token_user_sid(buffer: &[usize]) -> *mut core::ffi::c_void {
     // SAFETY: token_user_for_processだけがこの関数へバッファを渡し、先頭には
     // GetTokenInformation(TokenUser)が初期化したTOKEN_USERが格納されている。
     unsafe { (*(buffer.as_ptr().cast::<TOKEN_USER>())).User.Sid }
-}
-
-struct OwnedHandle(HANDLE);
-
-impl OwnedHandle {
-    fn new(handle: HANDLE) -> io::Result<Self> {
-        if handle.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self(handle))
-    }
-
-    fn get(&self) -> HANDLE {
-        self.0
-    }
-}
-
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        // SAFETY: OwnedHandleは有効な所有ハンドルだけを保持し、Dropは一度だけ呼ばれる。
-        unsafe {
-            CloseHandle(self.0);
-        }
-    }
 }
 
 fn socket_name_for_current_user() -> Result<String> {

@@ -833,11 +833,15 @@ impl PrototypeApp {
             .close_confirmation
             .as_ref()
             .is_some_and(|confirmation| confirmation.scope != CloseScope::Tab);
-        let bulk_close_in_progress = self.window_close_pending
-            || self.close_all_pending
-            || bulk_confirmation
-            || self.allow_window_close
-            || self.session_close_failure.is_some();
+        let bulk_close_in_progress = [
+            self.window_close_pending,
+            self.close_all_pending,
+            bulk_confirmation,
+            self.allow_window_close,
+            self.session_close_failure.is_some(),
+        ]
+        .into_iter()
+        .any(|active| active);
         if !bulk_close_in_progress {
             return;
         }
@@ -1095,10 +1099,8 @@ impl PrototypeApp {
     // 外部変更との競合からの復旧
     // =================================================================
     fn save_conflicted_document_as(&mut self, index: usize) {
-        if !matches!(self.documents[index].save_as, SaveAsState::Idle)
-            || self.documents[index].save_in_flight
-            || self.documents[index].reload_in_flight
-        {
+        let tab = &self.documents[index];
+        if tab.is_reloading_or_saving_as() || tab.save_in_flight {
             return;
         }
         let source = self.tabs.tabs()[index].path();
@@ -1224,13 +1226,7 @@ impl PrototypeApp {
             return;
         }
 
-        let tab = &self.documents[index];
-        if tab.is_saving()
-            || tab.reload_in_flight
-            || tab.external_resume_in_flight
-            || tab.rename_scan_in_flight
-            || tab.state == DocumentState::Suspended
-        {
+        if self.documents[index].blocks_conflict_reload() {
             self.documents[index].error = Some(document_failure_message(
                 "reload",
                 "a save, rename, or reload is already in progress",
@@ -1574,11 +1570,7 @@ impl PrototypeApp {
         let open_pressed = context.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::O));
         // 未解決のクローズ処理の下でネイティブダイアログを開始してはならない。
         // ユーザーが決定するまで、その処理が文書集合を所有する。
-        if open_pressed
-            && !self.window_close_pending
-            && !self.close_all_pending
-            && self.close_confirmation.is_none()
-        {
+        if open_pressed && !self.close_flow_active() {
             self.pick_pdf_and_open();
         }
         let find_pressed = context.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::F));
@@ -1669,9 +1661,7 @@ impl PrototypeApp {
             }
         }
 
-        let close_flow_active = self.window_close_pending
-            || self.close_all_pending
-            || self.close_confirmation.is_some();
+        let close_flow_active = self.close_flow_active();
         let reopen_closed_tab_pressed = context
             .input_mut(|input| input.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::T));
         if reopen_closed_tab_pressed && self.can_restore_closed_tab() {
@@ -1763,50 +1753,58 @@ impl PrototypeApp {
     fn handle_arrow_navigation(&mut self, context: &egui::Context) -> Option<NavigationArrow> {
         // UI 構築前のショートカットとは分け、同フレームに開いたメニューや入力欄にも
         // 所有権を譲る。未知のフォーカス先も文書操作より優先する。
-        let explicit_navigation = self.active_index().is_some_and(|index| {
-            let view = &self.documents[index].view;
-            view.pan_requested_offset.is_some() || view.autoscroll.is_some()
-        });
-        let input_blocked = explicit_navigation
-            || context
-                .memory(|memory| memory.focused().is_some() || memory.top_modal_layer().is_some())
-            || egui::Popup::is_any_open(context)
-            || self.annotation_editor.is_some()
-            || self.annotation_picker.is_some()
-            || self.close_confirmation.is_some()
-            || self.discard_reload_confirmation.is_some()
-            || self.session_close_failure.is_some()
-            || self.window_close_pending
-            || self.close_all_pending
-            || self.about_open
-            || self.documents.iter().any(|tab| tab.search_ime_composing)
-            || context.input(|input| {
-                !input.focused
-                    || input.modifiers.any()
-                    || input.pointer.any_down()
-                    || input.raw.events.iter().any(|event| {
-                        matches!(
-                            event,
-                            Event::Ime(_) | Event::MouseWheel { .. } | Event::Zoom(_)
-                        ) || matches!(
-                            event,
-                            Event::Key {
-                                key: Key::PageUp | Key::PageDown,
-                                pressed: true,
-                                ..
-                            }
-                        )
-                    })
-            });
-        let owner = (!input_blocked)
-            .then(|| {
-                self.active_index().map(|index| {
-                    let tab = &self.documents[index];
-                    (tab.document_id, tab.view.display_mode)
-                })
-            })
-            .flatten();
+        let owner = self.arrow_navigation_owner(context);
         self.arrow_navigation.read(context, owner)
+    }
+
+    fn arrow_navigation_owner(&self, context: &egui::Context) -> Option<(u64, DisplayMode)> {
+        let tab = &self.documents[self.active_index()?];
+        if tab.view.pan_requested_offset.is_some() || tab.view.autoscroll.is_some() {
+            return None;
+        }
+        if self.ui_claims_arrow_navigation(context) {
+            return None;
+        }
+        if self.documents.iter().any(|tab| tab.search_ime_composing) {
+            return None;
+        }
+        let competing_input = context.input(|input| {
+            if !input.focused || input.modifiers.any() || input.pointer.any_down() {
+                return true;
+            }
+            input.raw.events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::Ime(_)
+                        | Event::MouseWheel { .. }
+                        | Event::Zoom(_)
+                        | Event::Key {
+                            key: Key::PageUp | Key::PageDown,
+                            pressed: true,
+                            ..
+                        }
+                )
+            })
+        });
+        (!competing_input).then_some((tab.document_id, tab.view.display_mode))
+    }
+
+    fn ui_claims_arrow_navigation(&self, context: &egui::Context) -> bool {
+        if context.memory(|memory| memory.focused().is_some() || memory.top_modal_layer().is_some())
+            || egui::Popup::is_any_open(context)
+        {
+            return true;
+        }
+        [
+            self.annotation_editor.is_some(),
+            self.annotation_picker.is_some(),
+            self.window_close_pending,
+            self.close_all_pending,
+            self.has_document_modal(),
+            self.about_open,
+        ]
+        .into_iter()
+        .any(|open| open)
     }
 
     fn move_page(&mut self, delta: isize) {
@@ -2204,11 +2202,7 @@ impl PrototypeApp {
     }
 
     fn prompt_next_close_all_document(&mut self) {
-        if self
-            .documents
-            .iter()
-            .any(|document| document.is_saving() || document.is_printing())
-        {
+        if self.close_waits_for_document_operations() {
             self.status = "保存または印刷の完了を待ってからすべて閉じます…".to_owned();
             return;
         }
@@ -2360,15 +2354,42 @@ impl PrototypeApp {
     }
 
     fn can_restore_closed_tab(&self) -> bool {
-        !self.closed_tabs.is_empty()
-            && !self.window_close_pending
-            && !self.close_all_pending
-            && self.close_confirmation.is_none()
+        !self.closed_tabs.is_empty() && !self.close_flow_active()
     }
 
     // =================================================================
     // ウィンドウのクローズとセッションの保存
     // =================================================================
+    fn close_flow_active(&self) -> bool {
+        self.window_close_pending || self.close_all_pending || self.close_confirmation.is_some()
+    }
+
+    fn has_document_modal(&self) -> bool {
+        self.close_confirmation.is_some()
+            || self.discard_reload_confirmation.is_some()
+            || self.session_close_failure.is_some()
+    }
+
+    fn close_waits_for_document_operations(&self) -> bool {
+        self.documents.iter().any(DocumentTab::blocks_close)
+    }
+
+    fn resume_pending_closes(&mut self, context: &egui::Context) {
+        if !self.window_close_pending && !self.close_all_pending {
+            return;
+        }
+        if self.close_confirmation.is_some() || self.close_waits_for_document_operations() {
+            return;
+        }
+        if self.window_close_pending && self.session_close_failure.is_none() {
+            self.prompt_next_window_document(context);
+        }
+        // ウィンドウの終了処理が確認を開いたときは、全タブを閉じる処理を待たせる。
+        if self.close_all_pending && self.close_confirmation.is_none() {
+            self.prompt_next_close_all_document();
+        }
+    }
+
     fn handle_window_close(&mut self, context: &egui::Context, suppress_close: bool) {
         let close_requested = context.input(|input| input.viewport().close_requested());
         if close_requested {
@@ -2403,11 +2424,7 @@ impl PrototypeApp {
         if self.session_close_failure.is_some() {
             return;
         }
-        if self
-            .documents
-            .iter()
-            .any(|document| document.is_saving() || document.is_printing())
-        {
+        if self.close_waits_for_document_operations() {
             self.status = "保存または印刷の完了を待ってから終了します…".to_owned();
             return;
         }
@@ -2714,31 +2731,18 @@ impl PrototypeApp {
     }
 
     fn can_create_highlight(&self) -> bool {
-        let Some(index) = self.active_index() else {
-            return false;
-        };
-        self.documents[index]
-            .info
-            .as_ref()
-            .is_some_and(|info| info.highlight_capability.is_allowed())
-            && !self.documents[index].print_in_flight
-            && !self.documents[index].reload_in_flight
-            && matches!(self.documents[index].save_as, SaveAsState::Idle)
-            && self.documents[index]
-                .selection
-                .as_ref()
-                .is_some_and(|selection| !selection.quads.is_empty())
+        self.active_index()
+            .is_some_and(|index| self.documents[index].can_create_highlight())
     }
 
     fn create_highlight(&mut self) {
-        if self.window_close_pending || self.close_all_pending || self.close_confirmation.is_some()
-        {
+        if self.close_flow_active() {
             return;
         }
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
-        if tab.reload_in_flight || !matches!(tab.save_as, SaveAsState::Idle) {
+        if tab.is_reloading_or_saving_as() {
             self.status = "外部PDFの再読み込みが完了するまで注釈を作成できません".to_owned();
             return;
         }
@@ -2995,9 +2999,7 @@ impl PrototypeApp {
     }
 
     fn request_annotation_update(&mut self, index: usize) {
-        if self.documents[index].reload_in_flight
-            || matches!(self.documents[index].save_as, SaveAsState::Saving(_))
-        {
+        if self.documents[index].blocks_annotation_update() {
             if let Some(editor) = self
                 .annotation_editor
                 .as_mut()
@@ -3074,9 +3076,7 @@ impl PrototypeApp {
         can_delete: bool,
     ) {
         let document_id = self.documents[index].document_id;
-        if self.documents[index].reload_in_flight
-            || !matches!(self.documents[index].save_as, SaveAsState::Idle)
-        {
+        if self.documents[index].is_reloading_or_saving_as() {
             self.error = Some("外部PDFの再読み込みが完了するまで注釈を変更できません。".to_owned());
             return;
         }
@@ -3127,29 +3127,18 @@ impl PrototypeApp {
     // 編集の取り消し・保存・印刷
     // =================================================================
     fn can_undo(&self) -> bool {
-        if self.window_close_pending || self.close_all_pending || self.close_confirmation.is_some()
-        {
+        if self.close_flow_active() {
             return false;
         }
-        if self.active_index().is_some_and(|index| {
-            let document_id = self.documents[index].document_id;
-            self.annotation_editor.as_ref().is_some_and(|editor| {
-                editor.document_id == document_id
-                    && (editor.is_dirty() || editor.mutation_in_flight)
-            })
-        }) {
+        let Some(index) = self.active_index() else {
             return false;
-        }
-        self.active_index().is_some_and(|index| {
-            let tab = &self.documents[index];
-            !tab.edit_history.is_empty()
-                && !tab.undo_in_flight
-                && !tab.save_in_flight
-                && !tab.reload_in_flight
-                && matches!(tab.save_as, SaveAsState::Idle)
-                && !tab.print_in_flight
-                && tab.service.is_some()
-        })
+        };
+        let tab = &self.documents[index];
+        let editor_blocks_undo = self.annotation_editor.as_ref().is_some_and(|editor| {
+            editor.document_id == tab.document_id
+                && (editor.is_dirty() || editor.mutation_in_flight)
+        });
+        !editor_blocks_undo && tab.can_undo()
     }
 
     fn undo(&mut self) {
@@ -3159,10 +3148,6 @@ impl PrototypeApp {
         let tab = self
             .active_tab_mut()
             .expect("can_undo requires an active tab");
-        if tab.reload_in_flight || !matches!(tab.save_as, SaveAsState::Idle) {
-            self.status = "外部PDFの再読み込みが完了するまでUndoできません".to_owned();
-            return;
-        }
         let action = tab
             .edit_history
             .last()
@@ -3182,14 +3167,13 @@ impl PrototypeApp {
     }
 
     fn save(&mut self) {
-        if self.window_close_pending || self.close_all_pending || self.close_confirmation.is_some()
-        {
+        if self.close_flow_active() {
             return;
         }
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
-        if tab.reload_in_flight || !matches!(tab.save_as, SaveAsState::Idle) {
+        if tab.is_reloading_or_saving_as() {
             self.status = "外部PDFの再読み込みが完了するまで保存できません".to_owned();
             return;
         }
@@ -3224,20 +3208,10 @@ impl PrototypeApp {
     fn can_print(&self) -> bool {
         // ネイティブダイアログは文書ワーカー上で動くため、オープン、保存、印刷、終了確認、
         // ワーカー不在は排他的に扱う。
-        self.active_index().is_some_and(|index| {
-            let tab = &self.documents[index];
-            tab.state != DocumentState::Opening
-                && tab.state != DocumentState::Suspended
-                && tab.state != DocumentState::Error
-                && !tab.save_in_flight
-                && !tab.reload_in_flight
-                && !tab.print_in_flight
-                && matches!(tab.save_as, SaveAsState::Idle)
-                && tab.service.is_some()
-                && tab.info.is_some()
-        }) && !self.window_close_pending
-            && !self.close_all_pending
-            && self.close_confirmation.is_none()
+        !self.close_flow_active()
+            && self
+                .active_index()
+                .is_some_and(|index| self.documents[index].can_print())
     }
 
     fn print(&mut self) {
@@ -5336,17 +5310,23 @@ impl PrototypeApp {
     }
 
     fn has_active_work(&self) -> bool {
-        self.ctrl_line_zoom_correction_active
-            || self.session_restore_progress.is_some()
-            || self.tab_drag.is_some()
-            || self
-                .annotation_editor
+        if [
+            self.ctrl_line_zoom_correction_active,
+            self.session_restore_progress.is_some(),
+            self.tab_drag.is_some(),
+            self.annotation_editor
                 .as_ref()
-                .is_some_and(|editor| editor.mutation_in_flight)
-            || self.viewports.values().any(|viewport| {
-                viewport.primary_interaction_in_progress() || viewport.blank_pan_in_progress()
-            })
-            || self.documents.iter().any(DocumentTab::has_active_work)
+                .is_some_and(|editor| editor.mutation_in_flight),
+        ]
+        .into_iter()
+        .any(|active| active)
+        {
+            return true;
+        }
+        let viewport_interaction_active = self.viewports.values().any(|viewport| {
+            viewport.primary_interaction_in_progress() || viewport.blank_pan_in_progress()
+        });
+        viewport_interaction_active || self.documents.iter().any(DocumentTab::has_active_work)
     }
 
     fn has_external_wait(&self) -> bool {
@@ -5639,29 +5619,39 @@ impl DocumentTab {
     }
 
     fn has_active_work(&self) -> bool {
-        self.state == DocumentState::Opening
-            || self.state == DocumentState::Saving
-            || !self.pending_tiles.is_empty()
-            || !self.pending_text_snapshots.is_empty()
-            || !self.pending_annotation_pages.is_empty()
-            || self.highlight_index.in_flight.is_some()
-            || (self.highlight_index.refresh_page.is_some() && self.highlight_index.error.is_none())
-            || self.pending_highlight_refresh_page.is_some()
-            || self.has_active_selection_request()
-            || self.outline_in_flight
-            || self
-                .view
+        if matches!(self.state, DocumentState::Opening | DocumentState::Saving) {
+            return true;
+        }
+        let page_display_work = [
+            !self.pending_tiles.is_empty(),
+            !self.pending_text_snapshots.is_empty(),
+            !self.pending_annotation_pages.is_empty(),
+            !self.pending_thumbnails.is_empty(),
+            self.view
                 .autoscroll
-                .is_some_and(|state| state.requested_offset.is_some())
-            || !self.pending_thumbnails.is_empty()
-            || self.search.in_progress
-            || self.pending_edits > 0
-            || self.undo_in_flight
-            || self.save_in_flight
-            || !matches!(self.save_as, SaveAsState::Idle)
-            || self.print_in_flight
-            || self.reload_in_flight
-            || self.pending_rebind_path.is_some()
+                .is_some_and(|state| state.requested_offset.is_some()),
+        ]
+        .into_iter()
+        .any(|pending| pending);
+        let highlight_refresh_ready =
+            self.highlight_index.refresh_page.is_some() && self.highlight_index.error.is_none();
+        let pending_highlight_work = self.highlight_index.in_flight.is_some()
+            || highlight_refresh_ready
+            || self.pending_highlight_refresh_page.is_some();
+        [
+            page_display_work,
+            pending_highlight_work,
+            self.has_active_selection_request(),
+            self.outline_in_flight,
+            self.search.in_progress,
+            self.pending_edits > 0,
+            self.undo_in_flight,
+            self.is_saving(),
+            self.is_printing(),
+            self.reload_in_flight,
+        ]
+        .into_iter()
+        .any(|active| active)
     }
 
     fn mark_worker_disconnected(&mut self) {
@@ -5758,6 +5748,10 @@ impl DocumentTab {
         self.print_in_flight
     }
 
+    fn blocks_close(&self) -> bool {
+        self.is_saving() || self.is_printing()
+    }
+
     fn has_unsaved_changes(&self) -> bool {
         self.state == DocumentState::ReadyDirty
             || self.state == DocumentState::Saving
@@ -5767,8 +5761,65 @@ impl DocumentTab {
     }
 
     // =================================================================
+    // 文書ワーカーへの操作の受付条件
+    // =================================================================
+    fn can_send_undo_or_print(&self) -> bool {
+        if self.is_reloading_or_saving_as() || self.is_printing() || self.save_in_flight {
+            return false;
+        }
+        self.service.is_some()
+    }
+
+    fn can_undo(&self) -> bool {
+        !self.edit_history.is_empty() && !self.undo_in_flight && self.can_send_undo_or_print()
+    }
+
+    fn can_print(&self) -> bool {
+        // Saving の表示状態が残っていても、保存が進行中かどうかは別に判定する。
+        let opened = matches!(
+            self.state,
+            DocumentState::ReadyClean | DocumentState::ReadyDirty | DocumentState::Saving
+        );
+        opened && self.info.is_some() && self.can_send_undo_or_print()
+    }
+
+    fn can_create_highlight(&self) -> bool {
+        if self.is_reloading_or_saving_as() || self.is_printing() {
+            return false;
+        }
+        self.info
+            .as_ref()
+            .is_some_and(|info| info.highlight_capability.is_allowed())
+            && self
+                .selection
+                .as_ref()
+                .is_some_and(|selection| !selection.quads.is_empty())
+    }
+
+    fn blocks_annotation_update(&self) -> bool {
+        // 別名保存がエディターの確定を待っている間は、注釈の更新を受け付ける。
+        self.reload_in_flight || matches!(self.save_as, SaveAsState::Saving(_))
+    }
+
+    // =================================================================
     // 外部変更後の文書の再読み込み
     // =================================================================
+    fn is_reloading_or_saving_as(&self) -> bool {
+        self.reload_in_flight || !matches!(self.save_as, SaveAsState::Idle)
+    }
+
+    fn blocks_conflict_reload(&self) -> bool {
+        [
+            self.is_saving(),
+            self.reload_in_flight,
+            self.external_resume_in_flight,
+            self.rename_scan_in_flight,
+            self.state == DocumentState::Suspended,
+        ]
+        .into_iter()
+        .any(|blocked| blocked)
+    }
+
     fn prepare_for_external_reload(&mut self, page_count: usize) {
         self.external_candidate = None;
         self.external_conflict = None;
@@ -6505,10 +6556,7 @@ impl eframe::App for PrototypeApp {
             self.cancel_all_viewport_interactions();
             self.copy_shortcut_active = false;
         }
-        let modal_open = self.close_confirmation.is_some()
-            || self.discard_reload_confirmation.is_some()
-            || self.session_close_failure.is_some();
-        if modal_open {
+        if self.has_document_modal() {
             // モーダルが閉じるまでポインターの意図を所有する。背景の autoscroll アンカーを
             // 保持するとダイアログの下で文書が動いてしまう。
             self.stop_visible_autoscroll();

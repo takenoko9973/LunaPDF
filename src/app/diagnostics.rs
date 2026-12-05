@@ -233,18 +233,37 @@ pub(super) struct DisplayReadiness {
     pub(super) has_visible_result: bool,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DisplayOutcome {
+    Pending,
+    Stable,
+    Unavailable,
+}
+
+impl DisplayReadiness {
+    fn outcome(&self) -> DisplayOutcome {
+        match (self.unavailable, self.render) {
+            (true, _) | (_, DisplayRenderState::Failed) => DisplayOutcome::Unavailable,
+            (false, DisplayRenderState::Succeeded)
+                if self.has_visible_request
+                    && !self.has_pending_visible_request
+                    && self.has_visible_result =>
+            {
+                DisplayOutcome::Stable
+            }
+            _ => DisplayOutcome::Pending,
+        }
+    }
+}
+
 /// 初期表示の要求と結果が揃ったかを、既存のDocumentTab状態から判定する。
 ///
 /// 復元なしの空起動や表示不能文書を、表示安定として扱わない。
 pub(super) fn display_is_stable(documents: &[DisplayReadiness]) -> bool {
     !documents.is_empty()
-        && documents.iter().all(|document| {
-            !document.unavailable
-                && document.render == DisplayRenderState::Succeeded
-                && document.has_visible_request
-                && !document.has_pending_visible_request
-                && document.has_visible_result
-        })
+        && documents
+            .iter()
+            .all(|document| document.outcome() == DisplayOutcome::Stable)
 }
 
 /// 初期表示が正常に完了しないことを、表示可能な文書について確認する。
@@ -255,20 +274,15 @@ pub(super) fn display_is_unavailable(documents: &[DisplayReadiness], allow_empty
     if documents.is_empty() {
         return allow_empty;
     }
-    let unavailable = |document: &DisplayReadiness| {
-        document.unavailable || document.render == DisplayRenderState::Failed
-    };
-    let stable = |document: &DisplayReadiness| {
-        !unavailable(document)
-            && document.render == DisplayRenderState::Succeeded
-            && document.has_visible_request
-            && !document.has_pending_visible_request
-            && document.has_visible_result
-    };
-    documents.iter().any(unavailable)
-        && documents
-            .iter()
-            .all(|document| unavailable(document) || stable(document))
+    let mut has_unavailable = false;
+    for document in documents {
+        match document.outcome() {
+            DisplayOutcome::Unavailable => has_unavailable = true,
+            DisplayOutcome::Stable => {}
+            DisplayOutcome::Pending => return false,
+        }
+    }
+    has_unavailable
 }
 
 // =================================================================

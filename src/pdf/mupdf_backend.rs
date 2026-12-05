@@ -2166,9 +2166,9 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
     #[cfg(windows)]
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, GetFileAttributesW, SetFileAttributesW,
-    };
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    #[cfg(windows)]
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN};
 
     use mupdf::pdf::Encryption;
     use mupdf::shape::{Shape, TextOptions};
@@ -3931,16 +3931,30 @@ mod tests {
     fn persist_callback_runs_only_after_current_version_check_succeeds() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("callback.pdf");
+        #[cfg(not(windows))]
         write_blank_pdf_for_test(&path);
         #[cfg(windows)]
         let original_attributes = {
-            let path_wide = wide_path(&path).unwrap();
+            use std::io::Write as _;
+
             let attributes = FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN;
-            // SAFETY: path_wide は呼び出し中有効な NUL 終端の UTF-16 パス。
-            let changed = unsafe { SetFileAttributesW(path_wide.as_ptr(), attributes) };
-            assert_ne!(changed, 0);
-            // SAFETY: 同じ NUL 終端パスを属性の取得にも使用する。
-            unsafe { GetFileAttributesW(path_wide.as_ptr()) }
+            let mut document = PdfDocument::new();
+            let _page = document.new_page(Size::new(300.0, 400.0)).unwrap();
+            let mut bytes = Vec::new();
+            document
+                .write_to_with_options(&mut bytes, PdfWriteOptions::default())
+                .unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .attributes(attributes)
+                .open(&path)
+                .unwrap()
+                .write_all(&bytes)
+                .unwrap();
+            let actual_attributes = fs::metadata(&path).unwrap().file_attributes();
+            assert_eq!(actual_attributes & attributes, attributes);
+            actual_attributes
         };
         let expected_version = read_document_version(&path).unwrap();
         let named_temp = TempFileBuilder::new()
@@ -3965,9 +3979,7 @@ mod tests {
         );
         #[cfg(windows)]
         {
-            let path_wide = wide_path(&path).unwrap();
-            // SAFETY: path_wide は呼び出し中有効な NUL 終端の UTF-16 パス。
-            let current_attributes = unsafe { GetFileAttributesW(path_wide.as_ptr()) };
+            let current_attributes = fs::metadata(&path).unwrap().file_attributes();
             assert_eq!(current_attributes, original_attributes);
         }
     }

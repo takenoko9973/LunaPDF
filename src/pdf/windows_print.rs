@@ -247,26 +247,30 @@ impl PrintDevice {
             self.orientation_change_supported = false;
             return Ok(None);
         };
-        // SAFETY: PrintDlgW から受け取った DEVMODEW はロック中で、DM_ORIENTATION が有効。
-        let old_value = unsafe { (*devmode_ptr).Anonymous1.Anonymous1.dmOrientation };
         let new_value = match orientation {
             PaperOrientation::Portrait => DMORIENT_PORTRAIT as i16,
             PaperOrientation::Landscape => DMORIENT_LANDSCAPE as i16,
         };
-        // SAFETY: self が所有する DEVMODEW はロック中で、dmOrientation は書き込み可能。
-        unsafe {
-            (*devmode_ptr).Anonymous1.Anonymous1.dmOrientation = new_value;
-        }
         // 同じDEVMODEWの公開dmOrientationだけを書き換え、driver private dataには触れずに
         // ResetDCWへ渡す。hDevModeは印刷ジョブの終了まで所有し続ける。
-        // SAFETY: self が DC を所有し、DEVMODEW のメモリは呼び出しが戻るまでロックしている。
-        let reset_dc = unsafe { ResetDCW(self.dc.0, devmode_ptr.cast_const()) };
-        if reset_dc.is_null() {
-            // SAFETY: まだロック中の DEVMODEW に元の値を書き戻してから、対応するロックを解除する。
-            unsafe {
+        // SAFETY: self が所有する DEVMODEW はロック中で、DM_ORIENTATION が有効なフィールドは書き込み可能。
+        let old_value = unsafe {
+            std::mem::replace(
+                &mut (*devmode_ptr).Anonymous1.Anonymous1.dmOrientation,
+                new_value,
+            )
+        };
+        // SAFETY: self が DC を所有し、DEVMODEW は ResetDCW と失敗時の書き戻しが終わるまで
+        // ロックしている。GlobalLock に対応する解除を同じハンドルで一度だけ行う。
+        let reset_dc = unsafe {
+            let reset_dc = ResetDCW(self.dc.0, devmode_ptr.cast_const());
+            if reset_dc.is_null() {
                 (*devmode_ptr).Anonymous1.Anonymous1.dmOrientation = old_value;
-                GlobalUnlock(self.devmode.0);
             }
+            GlobalUnlock(self.devmode.0);
+            reset_dc
+        };
+        if reset_dc.is_null() {
             let (printable_area, paper_size) = device_state(self.dc.0)?;
             ensure!(
                 paper_size == self.paper_size,
@@ -274,10 +278,6 @@ impl PrintDevice {
             );
             self.printable_area = printable_area;
             return Ok(None);
-        }
-        // SAFETY: ResetDCW が戻り、同じハンドルの GlobalLock が成功している。
-        unsafe {
-            GlobalUnlock(self.devmode.0);
         }
         self.dc.0 = reset_dc;
         let (printable_area, paper_size) = device_state(self.dc.0)?;
@@ -317,25 +317,24 @@ fn devmode_state(handle: HGLOBAL) -> (bool, Option<PaperOrientation>) {
         return (false, None);
     };
     // SAFETY: PrintDlgW が返した DEVMODEW はロック中で、dmOrientation は DM_ORIENTATION がある場合に読む。
-    let state = unsafe {
+    let orientation = unsafe {
         let devmode = &*devmode_ptr;
-        let supported = devmode.dmFields & DM_ORIENTATION != 0;
-        let orientation = if supported {
-            match devmode.Anonymous1.Anonymous1.dmOrientation as u32 {
-                DMORIENT_PORTRAIT => Some(PaperOrientation::Portrait),
-                DMORIENT_LANDSCAPE => Some(PaperOrientation::Landscape),
-                _ => None,
-            }
+        if devmode.dmFields & DM_ORIENTATION != 0 {
+            Some(devmode.Anonymous1.Anonymous1.dmOrientation as u32)
         } else {
             None
-        };
-        (supported && orientation.is_some(), orientation)
+        }
     };
     // SAFETY: 同じハンドルの GlobalLock が成功しており、読み取りは完了している。
     unsafe {
         GlobalUnlock(handle);
     }
-    state
+    let orientation = match orientation {
+        Some(DMORIENT_PORTRAIT) => Some(PaperOrientation::Portrait),
+        Some(DMORIENT_LANDSCAPE) => Some(PaperOrientation::Landscape),
+        _ => None,
+    };
+    (orientation.is_some(), orientation)
 }
 
 fn lock_devmode(handle: HGLOBAL) -> Option<*mut DEVMODEW> {
@@ -396,6 +395,8 @@ fn print_selected_pages(
                 .offset_y
                 .checked_add(i32::try_from(strip.pixel_y)?)
                 .context("print destination exceeds GDI coordinates")?;
+            let width = i32::try_from(plan.layout.pixel_width)?;
+            let height = i32::try_from(strip.pixel_height)?;
             // SAFETY: 開始済みのページに、BITMAPINFO と同じ寸法の 32 bpp の帯を同期転送する。
             // ピクセルの領域と BITMAPINFO は呼び出し中有効。
             let copied = unsafe {
@@ -403,12 +404,12 @@ fn print_selected_pages(
                     context.device.dc(),
                     plan.layout.offset_x,
                     destination_y,
-                    i32::try_from(plan.layout.pixel_width)?,
-                    i32::try_from(strip.pixel_height)?,
+                    width,
+                    height,
                     0,
                     0,
-                    i32::try_from(plan.layout.pixel_width)?,
-                    i32::try_from(strip.pixel_height)?,
+                    width,
+                    height,
                     tile.pixels_rgba.as_ptr().cast::<c_void>(),
                     &bitmap_info,
                     DIB_RGB_COLORS,

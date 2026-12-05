@@ -41,10 +41,10 @@ pub(crate) fn default_app_menu_item(state: &DefaultAppState) -> (&'static str, b
 /// して扱い、それ以外のHRESULTは呼び出し元へ返す。
 fn query_string_with_buffer<F>(mut query: F) -> io::Result<Option<String>>
 where
-    F: FnMut(*mut u16, &mut u32) -> i32,
+    F: FnMut(Option<&mut [u16]>, &mut u32) -> i32,
 {
     let mut required_length = 0;
-    let first_result = query(std::ptr::null_mut(), &mut required_length);
+    let first_result = query(None, &mut required_length);
     if first_result == NO_ASSOCIATION_HRESULT {
         return Ok(None);
     }
@@ -59,7 +59,7 @@ where
     }
 
     let mut buffer = vec![0_u16; required_length as usize];
-    let result = query(buffer.as_mut_ptr(), &mut required_length);
+    let result = query(Some(&mut buffer), &mut required_length);
     if result != S_OK {
         return Err(hresult_error("AssocQueryStringW の本照会", result));
     }
@@ -105,6 +105,7 @@ fn wide_string(value: &str) -> Vec<u16> {
 pub(crate) fn query_default_app_state() -> io::Result<DefaultAppState> {
     let extension = wide_string(PDF_EXTENSION);
     let prog_id = query_string_with_buffer(|output, length| {
+        let output = output.map_or(std::ptr::null_mut(), <[u16]>::as_mut_ptr);
         // SAFETY: 拡張子は NUL 終端で、出力先はサイズ照会時の null または length が示す容量の領域。
         unsafe {
             AssocQueryStringW(
@@ -197,19 +198,16 @@ mod tests {
         let mut calls = 0;
         let actual = query_string_with_buffer(|output, length| {
             calls += 1;
-            if output.is_null() {
+            if let Some(output) = output {
+                assert_eq!(*length as usize, encoded.len() + 1);
+                output[..encoded.len()].copy_from_slice(&encoded);
+                output[encoded.len()] = 0;
+                *length = encoded.len() as u32;
+                S_OK
+            } else {
                 assert_eq!(*length, 0);
                 *length = (encoded.len() + 1) as u32;
                 S_FALSE
-            } else {
-                assert_eq!(*length as usize, encoded.len() + 1);
-                // SAFETY: 出力先には終端を含む容量があり、入力の encoded とは別の領域にある。
-                unsafe {
-                    std::ptr::copy_nonoverlapping(encoded.as_ptr(), output, encoded.len());
-                    *output.add(encoded.len()) = 0;
-                }
-                *length = encoded.len() as u32;
-                S_OK
             }
         })
         .unwrap();
