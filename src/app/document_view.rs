@@ -1,7 +1,8 @@
 use super::navigation::{
-    AutoscrollOffsets, adjacent_page_index, clamp_scroll_offset, normalized_page_point,
-    paint_autoscroll_marker, pointer_over_any_rect, scroll_area_state_id,
-    single_page_centered_offset, single_page_geometry, single_page_wheel_steps, update_autoscroll,
+    AutoscrollOffsets, MAX_ZOOM, MIN_ZOOM, NavigationArrow, adjacent_page_index,
+    clamp_scroll_offset, normalized_page_point, paint_autoscroll_marker, pointer_over_any_rect,
+    scroll_area_state_id, single_page_centered_offset, single_page_geometry,
+    single_page_wheel_steps, update_autoscroll,
 };
 use super::rendering::{paint_page_tiles, single_page_tile_requests, tile_requests_for_page};
 use super::*;
@@ -9,12 +10,14 @@ use crate::domain::document::PageRect;
 use crate::domain::selection::PageLinkTarget;
 use crate::domain::tabs::SplitGroupId;
 use crate::ui::annotation_editor::annotation_overlay_rect;
-use crate::ui::tabs::paint_tab_drag_preview;
+use crate::ui::tabs::{paint_tab_drag_preview, tab_reveal_for_selection_change};
 use crate::ui::viewport::{
     PageCursorTarget, PageInteraction, PageInteractionInput, pdf_cursor_icon,
 };
 use crate::ui::workspace::{SplitRects, split_rects};
 
+// パネルサイズが確定する過程ではサブピクセル丸めで Fit モードが変化しうる。
+// 0.1% 未満の差を無視し、見た目が同じ連続フレームで全ページを無効化しない。
 const ZOOM_CHANGE_EPSILON: f32 = 0.001;
 
 // 1 論理ポイントで PAGE_GAP と ScrollArea の小数丸めを吸収するが、可視ページの
@@ -833,6 +836,204 @@ impl PrototypeApp {
 // =================================================================
 // 配置済みページの描画と入力
 // =================================================================
+impl PrototypeApp {
+    // =================================================================
+    // ポインター操作と自動スクロールの中断
+    // =================================================================
+    pub(super) fn stop_visible_autoscroll(&mut self) {
+        for index in self.visible_indices() {
+            self.documents[index].view.stop_autoscroll();
+        }
+    }
+
+    pub(super) fn cancel_all_viewport_interactions(&mut self) {
+        for viewport in self.viewports.values_mut() {
+            viewport.cancel_primary_interaction();
+        }
+    }
+
+    pub(super) fn cancel_active_viewport_interaction(&mut self) {
+        let side = self.focused_side();
+        if let Some(viewport) = self.viewports.get_mut(&side) {
+            viewport.cancel_primary_interaction();
+        }
+    }
+
+    pub(super) fn cancel_viewport_for_index(&mut self, index: usize) {
+        if let Some(side) = self.side_for_index(index)
+            && let Some(viewport) = self.viewports.get_mut(&side)
+        {
+            viewport.cancel_primary_interaction();
+        }
+    }
+
+    // =================================================================
+    // タブ選択と分割ペインのフォーカス
+    // =================================================================
+    pub(super) fn active_index(&self) -> Option<usize> {
+        self.tabs.selected_index()
+    }
+
+    pub(super) fn active_tab_mut(&mut self) -> Option<&mut DocumentTab> {
+        let index = self.active_index()?;
+        self.documents.get_mut(index)
+    }
+
+    pub(super) fn visible_indices(&self) -> Vec<usize> {
+        self.tabs
+            .visible_tab_ids()
+            .into_iter()
+            .filter_map(|tab_id| self.tabs.tab_registry_index(tab_id))
+            .collect()
+    }
+
+    pub(super) fn is_visible_index(&self, index: usize) -> bool {
+        self.tabs
+            .tabs()
+            .get(index)
+            .is_some_and(|tab| self.tabs.visible_tab_ids().contains(&tab.id()))
+    }
+
+    pub(super) fn side_for_index(&self, index: usize) -> Option<SplitSide> {
+        let tab_id = self.tabs.tabs().get(index)?.id();
+        match self
+            .tabs
+            .visible_tab_ids()
+            .iter()
+            .position(|id| *id == tab_id)?
+        {
+            0 => Some(SplitSide::First),
+            1 => Some(SplitSide::Second),
+            _ => None,
+        }
+    }
+
+    pub(super) fn focused_side(&self) -> SplitSide {
+        let Some(active) = self.tabs.active_tab_id() else {
+            return SplitSide::First;
+        };
+        let Some(group) = self.tabs.active_split() else {
+            return SplitSide::First;
+        };
+        if group.tab(SplitSide::First) == active {
+            SplitSide::First
+        } else {
+            SplitSide::Second
+        }
+    }
+
+    pub(super) fn sync_pane_viewports(&mut self) {
+        let split_visible = self.tabs.active_split().is_some();
+        self.viewports.retain(|side, viewport| {
+            let retained = *side == SplitSide::First || split_visible;
+            if !retained {
+                viewport.cancel_primary_interaction();
+            }
+            retained
+        });
+        self.viewports.entry(SplitSide::First).or_default();
+        if split_visible {
+            self.viewports.entry(SplitSide::Second).or_default();
+        }
+    }
+
+    pub(super) fn activate_document(
+        &mut self,
+        index: usize,
+        previous: Option<usize>,
+        previously_visible: &[usize],
+    ) {
+        if let Some(tab_to_reveal) = tab_reveal_for_selection_change(previous, index) {
+            self.tab_to_reveal = Some(tab_to_reveal);
+        }
+        if let Some(previous) = previous.filter(|previous| *previous != index) {
+            self.documents[previous].view.stop_autoscroll();
+            // 表示セットの切替では同じスロットへ別文書が入るため、古い文書の未完了操作を
+            // どちらの新しいPDF面にも引き継がない。
+            self.cancel_all_viewport_interactions();
+        }
+
+        let currently_visible = self.visible_indices();
+        for previous_visible in previously_visible
+            .iter()
+            .copied()
+            .filter(|previous| !currently_visible.contains(previous))
+        {
+            // ペイン内選択が変わって画面から外れた文書だけを取り消す。フォーカスだけが
+            // 変わった反対側ペインの可視要求は残す。
+            self.documents[previous_visible].cancel_rendering_requests();
+            self.documents[previous_visible].fit_render_deadline = None;
+            self.documents[previous_visible].invalidate_text_snapshots();
+            self.documents[previous_visible].invalidate_annotation_pages();
+            let generation = self.documents[previous_visible].search.interrupt();
+            let _queued = self.documents[previous_visible]
+                .send(DocumentCommand::SetSearchGeneration(generation));
+        }
+
+        self.sync_pane_viewports();
+        for visible_index in currently_visible {
+            if self.documents[visible_index].state == DocumentState::Suspended {
+                let path = self.tabs.tabs()[visible_index].path().to_path_buf();
+                let expected = self.documents[visible_index].resume_version_for_activation();
+                if expected.is_some_and(|version| {
+                    self.documents[visible_index].failed_external_version == Some(version)
+                }) {
+                    continue;
+                }
+                if let Some(expected) = expected {
+                    self.documents[visible_index].resume(path, expected);
+                    self.status = "Reopening suspended PDF after external-change check…".to_owned();
+                }
+            }
+        }
+        let sequence = self.next_activity_sequence();
+        self.documents[index].last_selected_sequence = sequence;
+        let page_count = self.documents[index]
+            .info
+            .as_ref()
+            .map_or(0, |info| info.page_bounds.len());
+        if self.documents[index].search.needs_restart(page_count) {
+            self.begin_search(index);
+        }
+    }
+
+    pub(super) fn select_tab(&mut self, index: usize) {
+        let previous = self.active_index();
+        let previously_visible = self.visible_indices();
+        if !self.tabs.select(index) {
+            return;
+        }
+        self.activate_document(index, previous, &previously_visible);
+    }
+
+    pub(super) fn focus_side(&mut self, side: SplitSide) {
+        let previous = self.active_index();
+        let previously_visible = self.visible_indices();
+        let Some(tab_id) = self.tabs.visible_tab_ids().get(side.index()).copied() else {
+            return;
+        };
+        if self.tabs.active_tab_id() == Some(tab_id) {
+            return;
+        }
+        if !self.tabs.select_tab(tab_id) {
+            return;
+        }
+        if let Some(index) = self.active_index() {
+            self.activate_document(index, previous, &previously_visible);
+        }
+    }
+
+    pub(super) fn select_next_tab(&mut self) {
+        let next_tab = self
+            .tabs
+            .next_entry_tab()
+            .and_then(|tab_id| self.tabs.tab_registry_index(tab_id));
+        if let Some(index) = next_tab {
+            self.select_tab(index);
+        }
+    }
+}
+
 fn paint_placed_page(
     ui: &mut egui::Ui,
     tab: &mut DocumentTab,

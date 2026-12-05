@@ -1,6 +1,39 @@
+use super::chrome::page_number_id;
 use super::*;
+use crate::domain::session::{DisplayMode as SessionDisplayMode, ZoomMode as SessionZoomMode};
 use crate::domain::settings::{DefaultDisplayMode, DefaultZoomMode};
-use eframe::egui::LayerId;
+use crate::ui::annotation_editor::annotation_comment_id;
+use eframe::egui::{LayerId, MouseWheelUnit, TouchPhase};
+
+// 詳細確認と全体表示の両方を覆いつつ、誤ったホイール操作で
+// ラスター割り当てが無制限に要求されない範囲に制限する。
+pub(super) const MIN_ZOOM: f32 = 0.25;
+pub(super) const MAX_ZOOM: f32 = 4.0;
+
+// Fit 表示のgeometryは即時更新するが、連続リサイズ中の中間倍率を MuPDF へ渡さない。
+// 125 ms は操作終了後の鮮明化を遅らせず、一般的なリサイズの連続フレームをまとめられる。
+pub(super) const FIT_RENDER_DEBOUNCE_DELAY: Duration = Duration::from_millis(125);
+
+// 高精度デバイスは離散的なホイール段階ではなくポイント差分を送る。
+// 24 論理ポイントなら端での偶発的な動きを除外しつつ、意図した短いトラックパッド
+// 操作を一般的な 1 行分以上遅延させない。
+const TRACKPAD_PAGE_THRESHOLD_POINTS: f32 = 24.0;
+
+// バックエンドが差分 0 のフレームを正確に送らない場合でも、短いアイドル区間で
+// トラックパッドの慣性と次の意図的な操作を分離する。
+const WHEEL_GESTURE_IDLE_SECONDS: f64 = 0.150;
+
+// ブラウザ風 autoscroll はアンカー付近で停止したままにする。12 論理ポイントなら
+// 一般的なデスクトップ DPI でのクリックの揺れを許容できる。
+const AUTOSCROLL_DEAD_ZONE_POINTS: f32 = 12.0;
+const AUTOSCROLL_SPEED_PER_POINT: f32 = 12.0;
+
+// 長いポインター移動と停止したフレームの双方を制限する。前者は制御不能なジャンプを
+// 防ぎ、100 ms なら 1 フレームを 480 論理ポイント未満に保てる。
+const AUTOSCROLL_MAX_SPEED_POINTS_PER_SECOND: f32 = 4_800.0;
+const AUTOSCROLL_MAX_FRAME_SECONDS: f32 = 0.100;
+
+const AUTOSCROLL_MARKER_RADIUS_POINTS: f32 = 8.0;
 
 // =================================================================
 // 矢印キーによる移動とページ境界の判定
@@ -680,6 +713,583 @@ pub(super) fn single_page_centered_offset(
         desired.x.clamp(0.0, maximum.x),
         desired.y.clamp(0.0, maximum.y),
     )
+}
+
+impl PrototypeApp {
+    // =================================================================
+    // ショートカットとテキスト入力フォーカス
+    // =================================================================
+    pub(super) fn handle_shortcuts(&mut self, context: &egui::Context) {
+        if !context.input(|input| input.focused) {
+            // eframe は UI 非表示中も logic を呼ぶ。PDF ビューの描画を待たず、
+            // 解放イベントが欠けた押下状態を破棄する。
+            self.arrow_navigation = ArrowNavigationState::default();
+        }
+        let open_pressed = context.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::O));
+        // 未解決のクローズ処理の下でネイティブダイアログを開始してはならない。
+        // ユーザーが決定するまで、その処理が文書集合を所有する。
+        if open_pressed && !self.close_flow_active() {
+            self.pick_pdf_and_open();
+        }
+        let find_pressed = context.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::F));
+        if find_pressed && let Some(index) = self.active_index() {
+            let document_id = self.documents[index].document_id;
+            context.memory_mut(|memory| {
+                memory.request_focus(search_query_id(document_id));
+            });
+            let page_count = self.documents[index]
+                .info
+                .as_ref()
+                .map_or(0, |info| info.page_bounds.len());
+            if self.documents[index].search.needs_restart(page_count) {
+                self.begin_search(index);
+            }
+        }
+        let escape_pressed =
+            context.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+        if escape_pressed && let Some(index) = self.active_index() {
+            // PDF ビューが生入力を読む前に Escape をここで消費するため、
+            // autoscroll はフレーム更新だけでなくこの分岐でも停止する必要がある。
+            self.documents[index].view.stop_autoscroll();
+            let document_id = self.documents[index].document_id;
+            let query_id = search_query_id(document_id);
+            let page_id = page_number_id(document_id);
+            let annotation_input_id = self
+                .annotation_editor
+                .as_ref()
+                .filter(|editor| editor.document_id == document_id)
+                .map(|editor| annotation_comment_id(document_id, editor.annotation_id));
+            if annotation_input_id
+                .is_some_and(|input_id| context.memory(|memory| memory.has_focus(input_id)))
+            {
+                // 最初の Escape は複数行エディターからフォーカスを外すだけにし、
+                // バッファを破棄したり背後の PDF を操作したりしてはならない。
+                context.memory_mut(|memory| {
+                    memory.surrender_focus(annotation_input_id.expect("checked above"));
+                });
+            } else if self
+                .annotation_editor
+                .as_ref()
+                .is_some_and(|editor| editor.document_id == document_id)
+            {
+                let editor = self
+                    .annotation_editor
+                    .as_mut()
+                    .expect("active document editor checked above");
+                if editor.mutation_in_flight {
+                    editor.notice = Some("注釈処理の完了を待っています。".to_owned());
+                } else if editor.is_dirty() {
+                    editor.notice = Some(
+                        "未保存の変更があります。保存または変更を破棄してください。".to_owned(),
+                    );
+                } else {
+                    self.annotation_editor = None;
+                }
+            } else if context.memory(|memory| memory.has_focus(page_id)) {
+                self.documents[index].page_input =
+                    (self.documents[index].view.current_page + 1).to_string();
+                self.documents[index].page_input_error = None;
+                context.memory_mut(|memory| memory.surrender_focus(page_id));
+            } else if context.memory(|memory| memory.has_focus(query_id)) {
+                context.memory_mut(|memory| memory.surrender_focus(query_id));
+            } else if !self.documents[index].search.query.is_empty()
+                || !self.documents[index].search.pages().is_empty()
+            {
+                self.documents[index].search.query.clear();
+                self.cancel_search(index);
+            }
+        }
+
+        let next_tab = context.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Tab));
+        if next_tab {
+            self.select_next_tab();
+        }
+
+        let text_input_has_focus = self.active_text_input_has_focus(context);
+        if !text_input_has_focus {
+            let page_up =
+                context.input_mut(|input| input.consume_key(Modifiers::NONE, Key::PageUp));
+            if page_up {
+                self.move_page(-1);
+            }
+            let page_down =
+                context.input_mut(|input| input.consume_key(Modifiers::NONE, Key::PageDown));
+            if page_down {
+                self.move_page(1);
+            }
+        }
+
+        let close_flow_active = self.close_flow_active();
+        let reopen_closed_tab_pressed = context
+            .input_mut(|input| input.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::T));
+        if reopen_closed_tab_pressed && self.can_restore_closed_tab() {
+            self.restore_closed_tab();
+        }
+        let save_pressed = context.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::S));
+        if save_pressed && !close_flow_active {
+            let annotation_editor_can_save = self.active_index().is_some_and(|index| {
+                let document_id = self.documents[index].document_id;
+                self.annotation_editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.document_id == document_id && editor.can_save())
+            });
+            if annotation_editor_can_save {
+                self.request_annotation_update(
+                    self.active_index()
+                        .expect("an active annotation editor belongs to an active tab"),
+                );
+            } else {
+                self.save();
+            }
+        }
+        let print_pressed = context.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::P));
+        if print_pressed && !close_flow_active && cfg!(windows) && self.can_print() {
+            self.print();
+        }
+        let undo_pressed = !text_input_has_focus
+            && context.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Z));
+        if undo_pressed && !close_flow_active {
+            let editor_blocks_undo = self
+                .annotation_editor
+                .as_ref()
+                .is_some_and(|editor| editor.is_dirty() || editor.mutation_in_flight);
+            if editor_blocks_undo {
+                if let Some(editor) = &mut self.annotation_editor {
+                    editor.notice = Some(
+                        "PDFの編集を元に戻す前に、注釈の変更を保存または破棄してください。"
+                            .to_owned(),
+                    );
+                }
+            } else {
+                self.undo();
+            }
+        }
+        let active_text_input = self.active_text_input_id(context);
+        let highlight_pressed = consume_highlight_shortcut(context, active_text_input);
+        if highlight_pressed && !close_flow_active {
+            self.create_highlight();
+        }
+        let text_input_owns_copy =
+            active_text_input.is_some_and(|input_id| text_edit_has_selection(context, input_id));
+        let pdf_selection_available = self.can_copy_selection();
+        let copy_pressed = consume_pdf_copy_event(
+            context,
+            &mut self.copy_shortcut_active,
+            text_input_owns_copy,
+            pdf_selection_available,
+        );
+        if copy_pressed {
+            self.copy_selection(context);
+        }
+    }
+
+    fn active_text_input_id(&self, context: &egui::Context) -> Option<Id> {
+        let index = self.active_index()?;
+        let document_id = self.documents[index].document_id;
+        let annotation_id = self
+            .annotation_editor
+            .as_ref()
+            .filter(|editor| editor.document_id == document_id)
+            .map(|editor| annotation_comment_id(document_id, editor.annotation_id));
+        [
+            Some(search_query_id(document_id)),
+            Some(page_number_id(document_id)),
+            annotation_id,
+        ]
+        .into_iter()
+        .flatten()
+        .find(|id| context.memory(|memory| memory.has_focus(*id)))
+    }
+
+    fn active_text_input_has_focus(&self, context: &egui::Context) -> bool {
+        self.active_text_input_id(context).is_some()
+    }
+
+    // =================================================================
+    // ページ移動とズーム
+    // =================================================================
+    pub(super) fn handle_arrow_navigation(
+        &mut self,
+        context: &egui::Context,
+    ) -> Option<NavigationArrow> {
+        // UI 構築前のショートカットとは分け、同フレームに開いたメニューや入力欄にも
+        // 所有権を譲る。未知のフォーカス先も文書操作より優先する。
+        let owner = self.arrow_navigation_owner(context);
+        self.arrow_navigation.read(context, owner)
+    }
+
+    fn arrow_navigation_owner(&self, context: &egui::Context) -> Option<(u64, DisplayMode)> {
+        let tab = &self.documents[self.active_index()?];
+        if tab.view.pan_requested_offset.is_some() || tab.view.autoscroll.is_some() {
+            return None;
+        }
+        if self.ui_claims_arrow_navigation(context) {
+            return None;
+        }
+        if self.documents.iter().any(|tab| tab.search_ime_composing) {
+            return None;
+        }
+        let competing_input = context.input(|input| {
+            if !input.focused || input.modifiers.any() || input.pointer.any_down() {
+                return true;
+            }
+            input.raw.events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::Ime(_)
+                        | Event::MouseWheel { .. }
+                        | Event::Zoom(_)
+                        | Event::Key {
+                            key: Key::PageUp | Key::PageDown,
+                            pressed: true,
+                            ..
+                        }
+                )
+            })
+        });
+        (!competing_input).then_some((tab.document_id, tab.view.display_mode))
+    }
+
+    fn ui_claims_arrow_navigation(&self, context: &egui::Context) -> bool {
+        if context.memory(|memory| memory.focused().is_some() || memory.top_modal_layer().is_some())
+            || egui::Popup::is_any_open(context)
+        {
+            return true;
+        }
+        [
+            self.annotation_editor.is_some(),
+            self.annotation_picker.is_some(),
+            self.window_close_pending,
+            self.close_all_pending,
+            self.has_document_modal(),
+            self.about_open,
+        ]
+        .into_iter()
+        .any(|open| open)
+    }
+
+    pub(super) fn move_page(&mut self, delta: isize) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        let Some(page_count) = tab.info.as_ref().map(|info| info.page_bounds.len()) else {
+            return;
+        };
+        let last_page = page_count.saturating_sub(1);
+        let target = tab
+            .view
+            .current_page
+            .saturating_add_signed(delta)
+            .min(last_page);
+        if target == tab.view.current_page {
+            return;
+        }
+        tab.jump_to_page(target);
+    }
+
+    pub(super) fn submit_page_number(&mut self, index: usize, input: &str) {
+        let page_count = self.documents[index]
+            .info
+            .as_ref()
+            .map_or(0, |info| info.page_bounds.len());
+        if let Some(page_index) = page_index_from_input(input, page_count) {
+            let page_number = page_index + 1;
+            self.documents[index].jump_to_page(page_index);
+            self.documents[index].page_input = page_number.to_string();
+            self.documents[index].page_input_error = None;
+            return;
+        }
+        self.documents[index].page_input =
+            (self.documents[index].view.current_page + 1).to_string();
+        self.documents[index].page_input_error = Some(format!(
+            "ページ番号は 1 から {page_count} の範囲で入力してください"
+        ));
+    }
+
+    pub(super) fn zoom_by(&mut self, factor: f32) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        let zoom = (tab.view.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        tab.set_zoom(zoom, ZoomMode::Fixed);
+    }
+
+    pub(super) fn correct_ctrl_line_zoom_delta(
+        &mut self,
+        raw_events: &[Event],
+        zoom_delta: f32,
+        multi_touch_active: bool,
+        zoom_modifier: Modifiers,
+        configured_line_scroll_speed: f32,
+    ) -> f32 {
+        if multi_touch_active {
+            // egui の公開APIでは、multi-touch中のzoom_deltaはwheelより優先されるため、
+            // 平滑化中のLine残差を推測で分解せず、Touchの値をそのまま採用する。
+            self.ctrl_line_zoom_correction_active = false;
+            return zoom_delta;
+        }
+
+        let mut has_ctrl_line = false;
+        let mut has_other_zoom_input = false;
+        for event in raw_events {
+            match event {
+                Event::MouseWheel {
+                    unit, modifiers, ..
+                } if modifiers.matches_any(zoom_modifier) => match unit {
+                    MouseWheelUnit::Line => has_ctrl_line = true,
+                    MouseWheelUnit::Point | MouseWheelUnit::Page => {
+                        has_other_zoom_input = true;
+                    }
+                },
+                Event::Zoom(_) => has_other_zoom_input = true,
+                _ => {}
+            }
+        }
+
+        if has_other_zoom_input {
+            // wheel残差と同フレームの非Line入力はegui内部で合成され、公開APIから分解
+            // できない。新しい入力へLine補正を掛けず、公開されたzoom値をそのまま使う。
+            self.ctrl_line_zoom_correction_active = false;
+            return zoom_delta;
+        }
+        if has_ctrl_line {
+            self.ctrl_line_zoom_correction_active = true;
+        }
+        if zoom_delta == 1.0 {
+            if !has_ctrl_line {
+                self.ctrl_line_zoom_correction_active = false;
+            }
+            return zoom_delta;
+        }
+        if !self.ctrl_line_zoom_correction_active
+            || !configured_line_scroll_speed.is_finite()
+            || configured_line_scroll_speed <= 0.0
+        {
+            return zoom_delta;
+        }
+
+        // egui が既に LineDelta を configured_line_scroll_speed で倍率化しているため、
+        // Ctrl+Line の zoom だけ native の line_scroll_speed 相当へ戻す。Point や
+        // pinch の入力を同じ指数で補正しないよう、上のイベント分類を通った場合に限る。
+        let native_line_scroll_speed = egui::InputOptions::default().line_scroll_speed;
+        zoom_delta.powf(native_line_scroll_speed / configured_line_scroll_speed)
+    }
+}
+
+impl DocumentTab {
+    // =================================================================
+    // 表示モードとページ移動
+    // =================================================================
+    pub(super) fn set_display_mode(&mut self, mode: DisplayMode) {
+        if self.view.switch_display_mode(mode) {
+            if mode == DisplayMode::SinglePage {
+                self.continuous_layout = ContinuousLayoutCache::default();
+            }
+            // 表示モードごとに ScrollArea の座標系が異なるため、古いモードのアンカーを
+            // 安全に再開できない。
+            self.view.stop_autoscroll();
+            self.invalidate_rendering();
+        }
+    }
+
+    pub(super) fn prepare_for_pane_transition(&mut self) {
+        self.view.stop_autoscroll();
+        // ScrollArea の永続IDはペイン階層を含む。所属変更後の新しいIDへ、文書が
+        // 最後に描画した中央アンカーを明示的に引き継ぐ。
+        match self.view.display_mode {
+            DisplayMode::Continuous => self.view.restore_anchor = self.view.center_anchor,
+            DisplayMode::SinglePage => {
+                self.view.restore_single_anchor = self.view.single_center_anchor
+            }
+        }
+    }
+
+    pub(super) fn jump_to_page(&mut self, page_index: usize) {
+        if !self.set_page_index(page_index) {
+            return;
+        }
+        match self.view.display_mode {
+            DisplayMode::Continuous => {
+                self.view.scroll_to_page = Some(page_index);
+                self.view.restore_anchor = None;
+            }
+            DisplayMode::SinglePage => {
+                let center = Vec2::splat(0.5);
+                self.view.single_center_anchor = Some(center);
+                self.view.restore_single_anchor = Some(center);
+            }
+        }
+    }
+
+    pub(super) fn jump_to_single_page_edge(&mut self, page_index: usize, anchor: Vec2) {
+        if !self.set_page_index(page_index) {
+            return;
+        }
+        self.view.single_center_anchor = Some(anchor);
+        self.view.restore_single_anchor = Some(anchor);
+    }
+
+    pub(super) fn jump_to_search_match(&mut self, anchor: PageAnchor) {
+        if !self.set_page_index(anchor.page_index) {
+            return;
+        }
+        match self.view.display_mode {
+            DisplayMode::Continuous => {
+                // ページ上端へのスクロールではページ下部のヒットが隠れる。保留中の中央
+                // アンカー経路を再利用し、ヒット全体を表示したままにする。
+                self.view.scroll_to_page = None;
+                self.view.restore_anchor = Some(anchor);
+            }
+            DisplayMode::SinglePage => {
+                let center = Vec2::new(anchor.page_x_fraction, anchor.page_y_fraction);
+                self.view.single_center_anchor = Some(center);
+                self.view.restore_single_anchor = Some(center);
+            }
+        }
+    }
+
+    /// 範囲を確認し共有ページ入力状態を更新してから、呼び出し側が表示モード固有の
+    /// 復元位置を設定できるようにする。
+    pub(super) fn set_page_index(&mut self, page_index: usize) -> bool {
+        let page_count = self.info.as_ref().map_or(0, |info| info.page_bounds.len());
+        if page_index >= page_count {
+            return false;
+        }
+        #[cfg(debug_assertions)]
+        if page_index != self.view.current_page {
+            self.render_performance
+                .begin_page_transition(page_index, Instant::now());
+        }
+        self.page_input_error = None;
+        self.view.continuous_arrow_position = None;
+        self.view.current_page = page_index;
+        true
+    }
+
+    // =================================================================
+    // ズームとフィット描画の遅延
+    // =================================================================
+    fn set_zoom(&mut self, zoom: f32, mode: ZoomMode) {
+        self.fit_render_deadline = None;
+        let scale_changed = self.view.zoom.to_bits() != zoom.to_bits();
+        if !scale_changed {
+            self.view.zoom_mode = mode;
+            return;
+        }
+        match self.view.display_mode {
+            DisplayMode::Continuous => self.view.restore_anchor = self.view.center_anchor,
+            DisplayMode::SinglePage => {
+                self.view.restore_single_anchor = self.view.single_center_anchor
+            }
+        }
+        self.view.zoom = zoom;
+        self.view.zoom_mode = mode;
+        #[cfg(debug_assertions)]
+        let canceled_requests = self.invalidate_rendering();
+        #[cfg(not(debug_assertions))]
+        self.invalidate_rendering();
+        #[cfg(debug_assertions)]
+        self.render_performance
+            .begin_zoom(zoom, canceled_requests, Instant::now());
+    }
+
+    pub(super) fn defer_fit_render(&mut self, zoom: f32, mode: ZoomMode, now: Instant) {
+        debug_assert!(matches!(mode, ZoomMode::FitWidth | ZoomMode::FitPage));
+        match self.view.display_mode {
+            DisplayMode::Continuous => self.view.restore_anchor = self.view.center_anchor,
+            DisplayMode::SinglePage => {
+                self.view.restore_single_anchor = self.view.single_center_anchor
+            }
+        }
+        self.view.zoom = zoom;
+        self.view.zoom_mode = mode;
+        // generation は確定した最後のtargetだけを区別する。ここで要求対象を空にして
+        // 既に走っている中間倍率の結果を texture/LRU へ受け入れない。
+        self.cancel_rendering_requests();
+        self.fit_render_deadline = Some(now + FIT_RENDER_DEBOUNCE_DELAY);
+    }
+
+    pub(super) fn commit_deferred_fit_render(&mut self, now: Instant) -> bool {
+        let Some(deadline) = self.fit_render_deadline else {
+            return false;
+        };
+        if now < deadline {
+            return false;
+        }
+        self.fit_render_deadline = None;
+        self.invalidate_rendering();
+        true
+    }
+
+    pub(super) fn fit_render_is_debounced(&self) -> bool {
+        self.fit_render_deadline.is_some()
+    }
+
+    pub(super) fn fit_render_deadline(&self) -> Option<Instant> {
+        self.fit_render_deadline
+    }
+}
+
+// =================================================================
+// コピーとハイライトのショートカット判定
+// =================================================================
+pub(super) fn consume_highlight_shortcut(
+    context: &egui::Context,
+    active_text_input: Option<Id>,
+) -> bool {
+    if active_text_input.is_some() {
+        // 単独の `h` はフォーカス中のエディターに属する。ここで消費すると文字を落とし、
+        // 無関係な注釈まで作ってしまう。
+        return false;
+    }
+    context.input_mut(|input| input.consume_key(Modifiers::NONE, Key::H))
+}
+
+pub(super) fn text_edit_has_selection(context: &egui::Context, id: Id) -> bool {
+    egui::TextEdit::load_state(context, id)
+        .and_then(|state| state.cursor.char_range())
+        .is_some_and(|range| !range.is_empty())
+}
+
+/// PDF の選択がコマンドを所有するときだけ、プラットフォームのコピーイベントを消費する。
+pub(super) fn consume_pdf_copy_event(
+    context: &egui::Context,
+    shortcut_active: &mut bool,
+    text_input_owns_copy: bool,
+    pdf_selection_available: bool,
+) -> bool {
+    context.input_mut(|input| {
+        let mut copy_pdf_selection = false;
+        let mut retained_events = Vec::with_capacity(input.events.len());
+        for event in input.events.drain(..) {
+            match event {
+                Event::Copy => {
+                    let first_copy_event = !*shortcut_active;
+                    *shortcut_active = true;
+                    if text_input_owns_copy {
+                        // PDF 選択を検討する前に TextEdit 自身の選択範囲がプラットフォームの
+                        // クリップボードへ届くよう、TextEdit 用の Event::Copy は保持する。
+                        retained_events.push(Event::Copy);
+                    } else if first_copy_event && pdf_selection_available {
+                        copy_pdf_selection = true;
+                    }
+                }
+                Event::Key {
+                    key: Key::C | Key::Insert | Key::Copy,
+                    pressed: false,
+                    ..
+                } => {
+                    // egui-winit は Ctrl+Insert と専用 Copy キーも Event::Copy に変換するため、
+                    // それらの解放で同じラッチを再有効化する。
+                    *shortcut_active = false;
+                    retained_events.push(event);
+                }
+                _ => retained_events.push(event),
+            }
+        }
+        input.events = retained_events;
+        copy_pdf_selection
+    })
 }
 
 #[cfg(test)]

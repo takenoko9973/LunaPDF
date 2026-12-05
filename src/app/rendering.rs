@@ -1,3 +1,4 @@
+use super::chrome::{THUMBNAIL_MAX_HEIGHT, THUMBNAIL_MAX_WIDTH};
 use super::navigation::{single_page_centered_offset, single_page_geometry};
 use super::*;
 use crate::render::tiles::TileGrid;
@@ -570,6 +571,60 @@ pub(super) fn closest_provisional_tile_keys(
         .collect::<Vec<_>>();
     selected.sort_by_key(|key| (key.spec.pixel_y, key.spec.pixel_x));
     selected
+}
+
+impl TileRenderIdentity {
+    pub(super) fn from_key(key: TileCacheKey) -> Self {
+        Self {
+            document_id: key.document_id,
+            page_index: key.page_index,
+            zoom_bits: key.zoom_bits,
+            pixels_per_point_bits: key.pixels_per_point_bits,
+            rotation_quarter_turns: key.rotation_quarter_turns,
+            revision: key.revision,
+        }
+    }
+
+    fn tile_key(self, spec: TileSpec) -> TileCacheKey {
+        TileCacheKey {
+            document_id: self.document_id,
+            page_index: self.page_index,
+            zoom_bits: self.zoom_bits,
+            pixels_per_point_bits: self.pixels_per_point_bits,
+            rotation_quarter_turns: self.rotation_quarter_turns,
+            revision: self.revision,
+            spec,
+        }
+    }
+}
+
+impl PrototypeApp {
+    // =================================================================
+    // 追い出されたタイルとサムネイルの除去
+    // =================================================================
+    pub(super) fn remove_evicted_gpu_tiles(&mut self, evicted: Vec<(TileCacheKey, ())>) {
+        for (key, ()) in evicted {
+            if let Some(document) = self
+                .documents
+                .iter_mut()
+                .find(|document| document.document_id == key.document_id)
+            {
+                document.tiles.remove(&key);
+            }
+        }
+    }
+
+    pub(super) fn remove_evicted_thumbnails(&mut self, evicted: Vec<(ThumbnailCacheKey, ())>) {
+        for (key, ()) in evicted {
+            if let Some(document) = self
+                .documents
+                .iter_mut()
+                .find(|document| document.document_id == key.document_id)
+            {
+                document.thumbnails.remove(&key);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,5 +1,7 @@
-use super::*;
+use std::sync::Arc;
 
+use super::*;
+use crate::domain::document::SearchPageResult;
 use crate::domain::search::{
     SearchCursor, next_search_match, search_match_anchor, search_page_order,
 };

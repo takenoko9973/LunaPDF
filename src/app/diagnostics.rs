@@ -2,8 +2,11 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::pdf::WorkerQueueSnapshot;
+use crate::domain::lifecycle::DocumentState;
+use crate::pdf::{DocumentService, WorkerQueueSnapshot};
 use crate::persistence::session_store::SessionStore;
+
+use super::{PageTransitionPerformance, PrototypeApp, RenderPerformance, ZoomPerformance};
 
 pub(super) const SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
 pub(super) const WARMUP_DURATION: Duration = Duration::from_secs(180);
@@ -751,6 +754,292 @@ fn set_display<T: std::fmt::Display>(fields: &mut [String], index: usize, value:
     if let Some(value) = value {
         fields[index] = value.to_string();
     }
+}
+
+// 250 ms 以内の入力をデバッグ計測上は 1 つの連続ズーム操作とみなす。最新倍率の
+// 描画を遅らせない十分短い間隔である。
+#[cfg(debug_assertions)]
+const ZOOM_INPUT_GROUP_IDLE_SECONDS: f64 = 0.250;
+
+impl PrototypeApp {
+    // =================================================================
+    // 文書状態の集計と診断ログの更新
+    // =================================================================
+    fn collect_diagnostics_snapshot(
+        &self,
+        resident_memory_bytes: Option<usize>,
+    ) -> DiagnosticsSnapshot {
+        let visible_indices = self.visible_indices();
+        let active_index = self.active_index();
+        let documents = self
+            .documents
+            .iter()
+            .enumerate()
+            .map(|(index, document)| {
+                let containers = ContainerCounts {
+                    tiles: document.tiles.len(),
+                    pending_tiles: document.pending_tiles.len(),
+                    wanted_tiles: document.wanted_tiles.len(),
+                    visible_tiles: document.visible_tiles.len(),
+                    thumbnails: document.thumbnails.len(),
+                    pending_thumbnails: document.pending_thumbnails.len(),
+                    text_snapshots: document.text_snapshots.len(),
+                    pending_text_snapshots: document.pending_text_snapshots.len(),
+                    annotation_pages: document.annotation_pages.len(),
+                    pending_annotation_pages: document.pending_annotation_pages.len(),
+                    highlight_index_pages: document.highlight_index.pages.len(),
+                    highlight_index_items: document
+                        .highlight_index
+                        .pages
+                        .values()
+                        .map(Vec::len)
+                        .sum(),
+                    search_pages: document.search.pages().len(),
+                    search_matches: document.search.match_count(),
+                };
+                let worker = document
+                    .service
+                    .as_ref()
+                    .map(DocumentService::diagnostics_snapshot)
+                    .unwrap_or_default();
+                DocumentDiagnosticsSnapshot {
+                    document_id: document.document_id,
+                    state: match document.state {
+                        DocumentState::Opening => "opening",
+                        DocumentState::ReadyClean => "ready_clean",
+                        DocumentState::ReadyDirty => "ready_dirty",
+                        DocumentState::Saving => "saving",
+                        DocumentState::Suspended => "suspended",
+                        DocumentState::Error => "error",
+                    },
+                    active: active_index == Some(index),
+                    visible: visible_indices.contains(&index),
+                    containers,
+                    worker,
+                }
+            })
+            .collect();
+        DiagnosticsSnapshot::from_documents(
+            // memory-stats の physical_mem は Linux/macOS では RSS、Windows では Working Set
+            // に対応するため、値の意味を変換せずそのまま記録する。
+            resident_memory_bytes,
+            LruSnapshot {
+                count: self.gpu_lru.len(),
+                current_weight_bytes: self.gpu_lru.current_bytes(),
+                budget_bytes: self.gpu_lru.budget(),
+            },
+            LruSnapshot {
+                count: self.thumbnail_lru.len(),
+                current_weight_bytes: self.thumbnail_lru.current_bytes(),
+                budget_bytes: self.thumbnail_lru.budget(),
+            },
+            visible_indices.len(),
+            active_index.and_then(|index| {
+                self.documents
+                    .get(index)
+                    .map(|document| document.document_id)
+            }),
+            documents,
+        )
+    }
+
+    pub(super) fn sample_diagnostics(&mut self) {
+        let now = Instant::now();
+        let phase = self.diagnostics.phase();
+        if matches!(
+            phase,
+            DiagnosticsPhase::Startup | DiagnosticsPhase::DisplayPending
+        ) {
+            let visible_indices = self.visible_indices();
+            let readiness = visible_indices
+                .into_iter()
+                .filter_map(|index| self.documents.get(index))
+                .map(|document| {
+                    let unavailable = matches!(
+                        document.state,
+                        DocumentState::Error | DocumentState::Suspended
+                    ) || document
+                        .info
+                        .as_ref()
+                        .is_some_and(|info| info.page_bounds.is_empty());
+                    let has_visible_request = !document.visible_tiles.is_empty();
+                    let has_pending_visible_request = document
+                        .visible_tiles
+                        .iter()
+                        .any(|key| document.pending_tiles.contains_key(key));
+                    let has_visible_result = !document.visible_tiles.is_empty()
+                        && document
+                            .visible_tiles
+                            .iter()
+                            .all(|key| document.tiles.contains_key(key));
+                    DisplayReadiness {
+                        unavailable,
+                        render: document.initial_display_render,
+                        has_visible_request,
+                        has_pending_visible_request,
+                        has_visible_result,
+                    }
+                })
+                .collect::<Vec<_>>();
+            let allow_empty =
+                phase == DiagnosticsPhase::DisplayPending && self.documents.is_empty();
+            if display_is_stable(&readiness) {
+                // UI 側の既存 visible tile 要求と結果を境界に使い、イベント処理中へ同期書き込みを
+                // 挟まず、restore完了と表示到達点を別イベントとして記録する。
+                self.diagnostics.display_stable(now);
+            } else if display_is_unavailable(&readiness, allow_empty) {
+                // 描画失敗や表示不能文書は表示安定とは区別するが、診断の観測自体は継続する。
+                self.diagnostics.display_unavailable(now);
+            }
+        }
+        if self.diagnostics.sample_due(now) {
+            let resident_memory_bytes =
+                memory_stats::memory_stats().map(|memory| memory.physical_mem);
+            let snapshot = self.collect_diagnostics_snapshot(resident_memory_bytes);
+            self.diagnostics.sample(now, &snapshot);
+        }
+        if let Some(error) = self.diagnostics.take_error() {
+            self.report_diagnostics_error(error);
+        }
+    }
+
+    pub(super) fn report_diagnostics_error(&mut self, error: String) {
+        self.error = Some(match self.error.take() {
+            Some(existing) => format!("{existing}\n{error}"),
+            None => error,
+        });
+    }
+}
+
+impl RenderPerformance {
+    // =================================================================
+    // ページ遷移とズームの計測開始
+    // =================================================================
+    pub(super) fn begin_page_transition(&mut self, target_page: usize, now: Instant) {
+        self.page_transition = Some(PageTransitionPerformance {
+            target_page,
+            input_at: now,
+            first_exact_tile: None,
+            full_exact_viewport: None,
+            cache_hit: None,
+            prefetch_used: None,
+        });
+    }
+
+    pub(super) fn note_page_cache_state(
+        &mut self,
+        page_index: usize,
+        cache_hit: bool,
+        prefetch_used: bool,
+    ) {
+        let Some(measurement) = self
+            .page_transition
+            .as_mut()
+            .filter(|measurement| measurement.target_page == page_index)
+        else {
+            return;
+        };
+        if measurement.cache_hit.is_none() {
+            measurement.cache_hit = Some(cache_hit);
+            measurement.prefetch_used = Some(prefetch_used);
+        }
+    }
+
+    pub(super) fn begin_zoom(&mut self, target_zoom: f32, canceled_requests: usize, now: Instant) {
+        let continuing_gesture = self.zoom.as_ref().is_some_and(|measurement| {
+            now.saturating_duration_since(measurement.last_input_at)
+                .as_secs_f64()
+                <= ZOOM_INPUT_GROUP_IDLE_SECONDS
+        });
+        let discarded_intermediate_requests = if continuing_gesture {
+            self.zoom
+                .as_ref()
+                .map_or(0, |measurement| measurement.discarded_intermediate_requests)
+                .saturating_add(canceled_requests)
+        } else {
+            // 安定した古いズームへの要求は「中間」処理ではない。同じジェスチャーの後続入力が
+            // あった場合だけ、以前の対象が古くなる。
+            0
+        };
+        self.zoom = Some(ZoomPerformance {
+            target_zoom,
+            last_input_at: now,
+            provisional_display: None,
+            first_exact_tile: None,
+            full_exact_viewport: None,
+            discarded_intermediate_requests,
+        });
+    }
+
+    // =================================================================
+    // 描画結果が画面に反映された時刻の記録
+    // =================================================================
+    pub(super) fn note_paint(
+        &mut self,
+        page_index: usize,
+        zoom: f32,
+        provisional_painted: bool,
+        exact_visible_painted: bool,
+        exact_visible_complete: bool,
+        now: Instant,
+    ) {
+        if let Some(measurement) = self
+            .page_transition
+            .as_mut()
+            .filter(|measurement| measurement.target_page == page_index)
+        {
+            let elapsed = now.saturating_duration_since(measurement.input_at);
+            if exact_visible_painted {
+                measurement.first_exact_tile.get_or_insert(elapsed);
+            }
+            if exact_visible_complete {
+                measurement.full_exact_viewport.get_or_insert(elapsed);
+            }
+        }
+
+        if let Some(measurement) = self
+            .zoom
+            .as_mut()
+            .filter(|measurement| measurement.target_zoom.to_bits() == zoom.to_bits())
+        {
+            let elapsed = now.saturating_duration_since(measurement.last_input_at);
+            if provisional_painted {
+                measurement.provisional_display.get_or_insert(elapsed);
+            }
+            if exact_visible_painted {
+                measurement.first_exact_tile.get_or_insert(elapsed);
+            }
+            if exact_visible_complete {
+                measurement.full_exact_viewport.get_or_insert(elapsed);
+            }
+        }
+    }
+}
+
+// =================================================================
+// 描画時間とメモリの診断表示
+// =================================================================
+pub(super) fn milliseconds(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1_000.0
+}
+
+pub(super) fn debug_duration(duration: Option<Duration>) -> String {
+    duration.map_or_else(
+        || "pending".to_owned(),
+        |duration| format!("{:.1} ms", milliseconds(duration)),
+    )
+}
+
+pub(super) fn debug_yes_no(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "pending",
+    }
+}
+
+pub(super) fn format_memory(bytes: usize) -> String {
+    format!("resident memory: {:.1} MiB", bytes as f64 / 1_048_576.0)
 }
 
 #[cfg(test)]

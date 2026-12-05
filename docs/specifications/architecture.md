@@ -9,7 +9,9 @@ LunaPDF は、複数の PDF をタブで扱うデスクトップアプリであ�
 | Domain | [`src/domain/`](../../src/domain/) に文書データ、選択、検索、タブ構成、外部変更の判断、セッション・設定のモデルを置く。ルールを `egui`、ファイル操作、JSON の読み書きから独立させ、状態遷移や入力データを単体で検証できるようにする。セッション・設定の型には既存形式を表す Serde の宣言があり、JSON 変換とファイル操作は永続化側が担う。 |
 | Infrastructure | [`src/pdf/`](../../src/pdf/) が PDF の処理とワーカー、[`src/persistence/`](../../src/persistence/) がファイルの読み書きと形式変換、[`src/platform/`](../../src/platform/) が OS 固有の操作を担う。ライブラリや OS の型・失敗処理を境界で扱い、文書の処理結果や状態判断には Domain の型を使う。 |
 | UI | [`src/ui/`](../../src/ui/) に `egui` のウィジェット、PDF のヒットテスト、表示と入力の処理を置く。文書データを描画し、入力を選択・パン・リンクなどの操作に変換する。文書への操作は Application が調停する。 |
-| Application | [`src/app.rs`](../../src/app.rs) と [`src/app/`](../../src/app/) がタブや表示の状態、描画要求、ワーカーイベント、保存・終了などを調停する。[起動処理](../../src/main.rs) が OS 連携とアプリを接続する。 |
+| Application | [`src/app.rs`](../../src/app.rs) がアプリを構築し、フレーム内の入力・イベント・描画の実行順を定める。[起動処理](../../src/main.rs) が OS 連携とアプリを接続する。 |
+
+Application の各機能は子モジュールが調停する。[文書操作](../../src/app/documents.rs) はワーカーの要求を送り、[イベント処理](../../src/app/events.rs) は結果を受け取る。[外部変更](../../src/app/external_changes.rs)、[セッションと設定](../../src/app/session.rs)、[終了処理](../../src/app/close.rs) は文書とアプリのライフサイクルを扱う。[注釈](../../src/app/annotations.rs)、[メニュー・ツールバー・タブ・サイドバー](../../src/app/chrome.rs)、[文書ペイン](../../src/app/document_view.rs)、[ナビゲーション](../../src/app/navigation.rs)、[診断](../../src/app/diagnostics.rs) はそれぞれの操作と状態を調停する。
 
 Application が Domain、UI、Infrastructure を利用し、UI と Infrastructure は必要な Domain 型を参照する。Domain から各層への逆向きの依存は持たせない。[`src/render/`](../../src/render/) は連続表示のページ配置、タイル分割、キャッシュの計算を担い、Application が利用する。ページ配置とタイル分割は Domain の幾何型を使い、GPU テクスチャの管理は Application が担う。
 
@@ -17,7 +19,7 @@ Application が Domain、UI、Infrastructure を利用し、UI と Infrastructur
 
 - **MuPDF と文書ワーカー。** ページ描画、構造化テキスト、検索、目次、リンク、標準ハイライト、PDF 保存を一つのエンジンで扱う。文書ごとのワーカーが MuPDF の文書を所有して操作を直列化し、UI とはコマンドとイベントで通信する。検索はページ単位で処理し、可視領域の描画要求を優先できるようにする。[MuPDF アダプター](../../src/pdf/mupdf_backend.rs)、[文書ワーカー](../../src/pdf/worker.rs)
 - **`egui` と `eframe`。** Windows と Linux で共通の Rust UI を使い、PDF のテクスチャ、選択範囲、注釈を独自の表示領域に重ねられる。描画バックエンドには、依存関係と起動コストを抑える方針で `glow` を採用している。[依存関係の宣言](../../Cargo.toml)、[ページ描画と座標投影](../../src/ui/viewport/paint.rs)、[ページのポインター操作](../../src/ui/viewport/interaction.rs)、[ペイン表示](../../src/app/document_view.rs)
-- **タイル描画とバイト予算付き LRU。** 高倍率でページ全体を画像化するとメモリ消費が増えるため、必要な領域をタイル単位で描画する。大きさの異なる画像を扱えるよう、保持上限はバイト重みの合計で管理する。ハッシュマップで位置を引き、双方向のインデックスで使用順を更新するため、参照・昇格・個々の削除は平均 O(1)。挿入時には予算に収まるまで最古のエントリを追い出すので、処理時間は追い出す件数に応じて増える。[タイル分割](../../src/render/tiles.rs)、[描画の要求とキャッシュ管理](../../src/app/rendering.rs)、[`WeightedLruCache`](../../src/render/cache.rs)
+- **タイル描画とバイト予算付き LRU。** 高倍率でページ全体を画像化するとメモリ消費が増えるため、必要な領域をタイル単位で描画する。大きさの異なる画像を扱えるよう、保持上限はバイト重みの合計で管理する。ハッシュマップで位置を引き、双方向のインデックスで使用順を更新するため、参照・昇格・個々の削除は平均 O(1)。挿入時には予算に収まるまで最古のエントリを追い出すので、処理時間は追い出す件数に応じて増える。[タイル分割](../../src/render/tiles.rs)、[タイル描画の要求管理](../../src/app/documents.rs)、[タイルの計算とキャッシュ](../../src/app/rendering.rs)、[`WeightedLruCache`](../../src/render/cache.rs)
 - **連続表示のレイアウトキャッシュ。** ページごとの累積配置を保持し、可視範囲のページを二分探索する。文書リビジョン、ページ数、倍率、実効コンテンツ幅で再利用を判断する。通常のスクロールや実効幅が変わらない再描画で、全ページの配置を作り直すコストを避けられる。[連続表示レイアウト](../../src/render/layout.rs)
 - **自動スクロールの待機。** 起点付近の不感帯やスクロール範囲の端ではマーカーを維持し、移動先が変わるフレームだけ自動スクロール用の再描画を要求する。動けない間に連続フレームを生成せず、ポインター入力があれば次の移動を判断できる。[ナビゲーション](../../src/app/navigation.rs)、[アプリの再描画間隔](../../src/app.rs)
 

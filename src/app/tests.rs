@@ -1,4 +1,36 @@
+use super::chrome::{
+    PAGE_INPUT_MINIMUM_COLUMNS, page_number_id, page_number_input_columns, page_number_input_width,
+    toolbar_singleline_text_edit,
+};
+use super::documents::{
+    RESIDENT_MEMORY_SAMPLE_INTERVAL, document_save_blocks_close, oldest_suspendable_index,
+    retain_visible_text_failures,
+};
+use super::events::{
+    annotation_page_result_is_current, document_failure_message, mark_thumbnail_failed,
+    text_snapshot_result_is_current,
+};
+use super::external_changes::find_same_folder_rename;
+use super::navigation::{
+    FIT_RENDER_DEBOUNCE_DELAY, consume_highlight_shortcut, consume_pdf_copy_event,
+    text_edit_has_selection,
+};
+use super::rendering::tile_result_is_current;
+use super::session::restored_runtime_layout;
 use super::*;
+use crate::domain::document::SearchPageResult;
+use crate::domain::lifecycle::{ExternalPollAction, same_file_identity, state_after_document_info};
+use crate::domain::selection::PagePoint;
+use crate::domain::session::{
+    DisplayMode as SessionDisplayMode, SessionEntry, SessionLayout, SessionState, SessionTab,
+    SplitDirection as SessionSplitDirection, ZoomMode as SessionZoomMode,
+};
+use crate::domain::tabs::RestoredTabEntry;
+use crate::pdf::read_document_version;
+use crate::ui::annotation_editor::annotation_comment_id;
+use crate::ui::icons::TOOLBAR_CONTROL_HEIGHT;
+use eframe::egui::{MouseWheelUnit, TouchPhase};
+use std::path::Path;
 
 use crate::domain::annotation::{AnnotationId, AnnotationKind, AnnotationSummary};
 use crate::domain::document::SearchMatch;

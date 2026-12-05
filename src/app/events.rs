@@ -1,4 +1,8 @@
+use super::rendering::{take_rgba_image, tile_result_is_current};
 use super::*;
+use crate::domain::lifecycle::state_after_document_info;
+use crate::pdf::DocumentEvent;
+use crossbeam_channel::TryRecvError;
 
 impl PrototypeApp {
     pub(super) fn receive_document_events(&mut self, context: &egui::Context) {
@@ -830,4 +834,76 @@ impl PrototypeApp {
             tab.initial_display_render = diagnostics::DisplayRenderState::Failed;
         }
     }
+}
+
+/// 内部ワーカー操作タグを、リリース UI で案内できるメッセージへ変換する。
+pub(super) fn document_failure_message(operation: &str, detail: &str) -> String {
+    // バックエンドの詳細は診断用に保持するが、先頭の要約では失敗内容とユーザーが
+    // 次にできることを常に日本語で説明する。
+    let guidance = match operation {
+        "open" => "PDFを開けませんでした。ファイルが破損していないか確認してください。",
+        "resume" | "document-info" => {
+            "PDFを再開できませんでした。ファイルの変更を確認し、タブを開き直してください。"
+        }
+        "render" => "ページを表示できませんでした。PDFを開き直してください。",
+        "selection" => "テキストを選択できませんでした。選択し直してください。",
+        "highlight" | "highlight-state" => {
+            "Highlightを作成できませんでした。PDFの編集制限を確認してください。"
+        }
+        "annotation-update" | "annotation-update-state" => {
+            "注釈を更新できませんでした。PDFの編集制限と注釈ロックを確認してください。"
+        }
+        "annotation-delete" | "annotation-delete-state" => {
+            "注釈を削除できませんでした。PDFの編集制限と注釈ロックを確認してください。"
+        }
+        "undo" | "undo-state" => {
+            "編集を元に戻せませんでした。PDFを開き直して状態を確認してください。"
+        }
+        "outline" => "目次を読み込めませんでした。PDFを開き直してください。",
+        "search" => "PDF内を検索できませんでした。検索語を確認して再実行してください。",
+        "print" => "PDFを印刷できませんでした。プリンターの状態と設定を確認してください。",
+        "save" => "PDFを保存できませんでした。ファイルの書き込み権限と空き容量を確認してください。",
+        _ => "PDFの処理に失敗しました。タブを開き直してください。",
+    };
+    format!("{guidance} 詳細: {detail}")
+}
+
+// =================================================================
+// テキスト・注釈・サムネイルの結果の判定
+// =================================================================
+pub(super) fn text_snapshot_result_is_current(
+    is_visible: bool,
+    key: TextSnapshotKey,
+    current_revision: Option<u64>,
+    page_count: usize,
+    wanted: &HashSet<TextSnapshotKey>,
+) -> bool {
+    // スクロール、タブ切り替え、注釈変更の後に抽出が完了することがある。UI やエラーに
+    // 影響できるのは完全に一致する表示中の文書状態だけである。
+    is_visible
+        && current_revision == Some(key.revision)
+        && key.page_index < page_count
+        && wanted.contains(&key)
+}
+
+pub(super) fn annotation_page_result_is_current(
+    is_visible: bool,
+    request: AnnotationPageRequest,
+    current_revision: Option<u64>,
+    wanted: &HashSet<AnnotationPageRequest>,
+) -> bool {
+    // 注釈 xref は文書内で可変な同一性である。非表示タブ、古い revision、表示外の
+    // ページからの結果を現在の UI の編集対象にしてはならない。
+    is_visible && current_revision == Some(request.expected_revision) && wanted.contains(&request)
+}
+
+pub(super) fn mark_thumbnail_failed(
+    pending: &mut HashSet<ThumbnailCacheKey>,
+    failed: &mut HashSet<ThumbnailCacheKey>,
+    key: ThumbnailCacheKey,
+) {
+    // 失敗したキーはユーザーが明示的に再試行するまでブロックする。他の保留ページは
+    // ワーカーコマンドが有効なのでそのまま保持する。
+    pending.remove(&key);
+    failed.insert(key);
 }
