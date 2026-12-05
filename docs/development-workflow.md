@@ -2,6 +2,30 @@
 
 Dev ContainerでLinux検証やWindows GNU cross-buildを行うときに使う手順です。どの検査が必要かは[検証マトリクス](verification-matrix.md)で選びます。
 
+## 定型検証
+
+対象 checkout の root から Windows PowerShell 5.1 で実行します。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify.ps1 -Profile fast -Filter search_text_edit
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify.ps1 -Profile full
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify.ps1 -Profile deps
+```
+
+[verify.ps1](../scripts/verify.ps1) は、稼働中の Compose workspace の `/workspace` が対象 checkout を指すことを照合し、一致したコンテナで Cargo を実行します。
+既定の `fast` はテスト、テストターゲットの型検査、整形、差分の空白を検査します。`-Filter` はテスト名の部分一致で対象を絞ります。
+テストには `cargo-nextest` を使い、未導入の場合は `cargo test` で実行します。
+`full` は Clippy、Windows GNU 向けの `cargo check`、文書検査、層境界検査も実行します。
+`deps` は `cargo deny check` を実行します。`cargo-deny` が見つからない場合は、対象の Dev Container を再ビルドしてください。
+
+文書検査と層境界検査は Docker なしで個別に実行できます。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-docs.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-layers.ps1
+```
+
 ## 対象checkoutとCompose projectの照合
 
 文書だけの変更など、Dev Containerを使わない作業ではDockerを確認しません。containerで検査を実行するときは、PowerShellで対象リポジトリのrootから始めます。

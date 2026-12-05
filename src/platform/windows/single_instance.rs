@@ -395,9 +395,11 @@ fn read_paths_from(reader: &mut impl Read) -> io::Result<Vec<PathBuf>> {
         }
         let mut path_bytes = vec![0u8; unit_count * size_of::<u16>()];
         reader.read_exact(&mut path_bytes)?;
-        let units = path_bytes
-            .chunks_exact(size_of::<u16>())
-            .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+        let (chunks, _) = path_bytes.as_chunks::<{ size_of::<u16>() }>();
+        let units = chunks
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect::<Vec<_>>();
         paths.push(PathBuf::from(OsString::from_wide(&units)));
     }
@@ -435,6 +437,7 @@ fn available_pipe_bytes(connection: &LocalSocketStream) -> io::Result<u32> {
     let LocalSocketStream::NamedPipe(named_pipe) = connection;
     let mut available = 0;
     // bufferを渡さないPeekNamedPipeはdataを消費せず、後続のRead実行可否だけを調べる。
+    // SAFETY: パイプは connection が所有し、受信可能なバイト数の出力先は呼び出し中有効。
     let succeeded = unsafe {
         PeekNamedPipe(
             named_pipe.inner().as_raw_handle(),

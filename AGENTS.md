@@ -16,6 +16,7 @@
 
 ## 検証方針
 
+- 定型検証の入口は [scripts/verify.ps1](scripts/verify.ps1) とする。文書の相対リンク・テスト宣言は [scripts/check-docs.ps1](scripts/check-docs.ps1)、層境界は [scripts/check-layers.ps1](scripts/check-layers.ps1) で個別に確認できる。
 - 挙動・契約に関係する最小の自動検査から始め、必要性に応じて範囲を広げる。[検証マトリクス](docs/verification-matrix.md)にある変更種別ごとの目安を使い、全テスト・全ターゲット・release build・installer生成を毎回要求しない。
 - `cargo check` は型・コンパイル検査であり、実行時の動作確認ではない。実行済み、失敗、環境制約で未実施、実機未検証を区別して報告する。
 - 実GUI起動・OS入力・Computer Use・screen capture・OCR・画素判定は通常の検証手段にしない。ユーザーが当該GUI受入確認を明示的に依頼した場合だけ行い、GUI未検証と実機未検証を成功扱いしない。

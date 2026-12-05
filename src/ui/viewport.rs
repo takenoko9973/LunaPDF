@@ -497,7 +497,7 @@ impl PageViewport {
                 Color32::from_rgba_unmultiplied(70, 155, 235, 40),
                 Stroke::new(1.0, Color32::from_rgba_unmultiplied(45, 120, 200, 120)),
             );
-            response.clone().on_hover_ui_at_pointer(|ui| {
+            response.on_hover_ui_at_pointer(|ui| {
                 match &link.target {
                     PageLinkTarget::ExternalUrl(url) => ui.label(url),
                     PageLinkTarget::InternalPage { page_index } => {
@@ -508,7 +508,7 @@ impl PageViewport {
         } else if hover_allowed && let Some(hit) = response_hit {
             let comments = annotation_hover_comments(hit.annotations(annotation_page));
             if !comments.is_empty() {
-                response.clone().on_hover_ui_at_pointer(|ui| {
+                response.on_hover_ui_at_pointer(|ui| {
                     for (index, comment) in comments.iter().enumerate() {
                         if index > 0 {
                             ui.separator();

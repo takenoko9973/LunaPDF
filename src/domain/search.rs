@@ -81,7 +81,7 @@ impl SearchState {
         let mut index = page_index + 1;
         while index < self.page_counts.len() {
             self.page_counts[index] = self.page_counts[index] - previous_count + count;
-            index += index & index.wrapping_neg();
+            index += index.isolate_lowest_one();
         }
     }
 

@@ -1115,7 +1115,7 @@ fn external_resume_opened_event_rebuilds_suspended_document_state() {
     tab.external_candidate = Some((current, 2));
     tab.resume_expected_version = Some(current);
 
-    app.apply_external_poll_action(0, path.clone(), ExternalPollAction::Resume((current, 2)));
+    app.apply_external_poll_action(0, path, ExternalPollAction::Resume((current, 2)));
     assert_eq!(app.documents[0].state, DocumentState::Opening);
     finish_async_document_open(&mut app);
 
@@ -1575,7 +1575,7 @@ fn external_open_request_uses_the_existing_tab_path_for_multiple_pdfs() {
     app.external_open_events = receiver;
 
     sender
-        .send(Ok(vec![first.clone(), second.clone(), first.clone()]))
+        .send(Ok(vec![first.clone(), second, first.clone()]))
         .unwrap();
     let request_received = app.receive_external_open_events(&egui::Context::default());
 
@@ -4920,7 +4920,7 @@ fn closed_tab_reopen_selects_existing_pdf_without_overwriting_its_view() {
     app.documents[0].view = ViewState::from_session(saved_view);
     app.select_tab(0);
     app.close_tab(0);
-    app.open_document(path.clone());
+    app.open_document(path);
     finish_async_document_opens(&mut app);
     assert_eq!(app.documents.len(), 2);
     app.documents[1].view = ViewState::from_session(current_view.clone());

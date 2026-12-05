@@ -104,15 +104,18 @@ fn wide_string(value: &str) -> Vec<u16> {
 #[cfg(windows)]
 pub(crate) fn query_default_app_state() -> io::Result<DefaultAppState> {
     let extension = wide_string(PDF_EXTENSION);
-    let prog_id = query_string_with_buffer(|output, length| unsafe {
-        AssocQueryStringW(
-            ASSOCF_NONE,
-            ASSOCSTR_PROGID,
-            extension.as_ptr(),
-            std::ptr::null(),
-            output,
-            length,
-        )
+    let prog_id = query_string_with_buffer(|output, length| {
+        // SAFETY: 拡張子は NUL 終端で、出力先はサイズ照会時の null または length が示す容量の領域。
+        unsafe {
+            AssocQueryStringW(
+                ASSOCF_NONE,
+                ASSOCSTR_PROGID,
+                extension.as_ptr(),
+                std::ptr::null(),
+                output,
+                length,
+            )
+        }
     })?;
     Ok(classify_default_app(prog_id.as_deref()))
 }
@@ -132,6 +135,7 @@ fn shell_execute_result(result: HINSTANCE) -> io::Result<()> {
 #[cfg(windows)]
 pub(in crate::platform) fn shell_open(uri: &str) -> io::Result<()> {
     let uri = wide_string(uri);
+    // SAFETY: URI は呼び出し中有効な NUL 終端 UTF-16 で、省略可能な引数は null を渡す。
     let result = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
@@ -199,6 +203,7 @@ mod tests {
                 S_FALSE
             } else {
                 assert_eq!(*length as usize, encoded.len() + 1);
+                // SAFETY: 出力先には終端を含む容量があり、入力の encoded とは別の領域にある。
                 unsafe {
                     std::ptr::copy_nonoverlapping(encoded.as_ptr(), output, encoded.len());
                     *output.add(encoded.len()) = 0;

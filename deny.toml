@@ -1,0 +1,41 @@
+[advisories]
+db-urls = ["https://github.com/RustSec/advisory-db"]
+
+[licenses]
+# Cargo.lock で解決された全ターゲットの必須ライセンスを許可する。
+# OR で選べる場合は、ここにあるライセンスで満たせるものを使う。
+allow = [
+    "0BSD",
+    "AGPL-3.0-only",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+# 0.8.0 のマニフェストでは廃止済みの AGPL-3.0 表記を使っている。
+# 同梱のライセンス本文が一致するときに現行の SPDX 識別子で扱う。
+[[licenses.clarify]]
+crate = "mupdf@0.8.0"
+expression = "AGPL-3.0-only"
+license-files = [{ path = "LICENSE", hash = 0x5dc0273a }]
+
+[[licenses.clarify]]
+crate = "mupdf-sys@0.8.0"
+expression = "AGPL-3.0-only"
+license-files = [{ path = "mupdf/COPYING", hash = 0x5dc0273a }]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-git = "deny"
+unknown-registry = "deny"

@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+#[cfg(any(debug_assertions, test))]
+use std::time::Duration;
+use std::time::Instant;
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
@@ -1260,7 +1262,7 @@ fn file_identity(_file: &fs::File, metadata: &fs::Metadata) -> Result<(u64, u64)
 #[cfg(windows)]
 fn file_identity(file: &fs::File, _metadata: &fs::Metadata) -> Result<(u64, u64)> {
     let mut information = BY_HANDLE_FILE_INFORMATION::default();
-    // 安全性: `file` は有効なオープンハンドルを所有し、`information` はこの同期 Windows API
+    // SAFETY: `file` は有効なオープンハンドルを所有し、`information` はこの同期 Windows API
     // 呼び出しの期間中、書き込み可能なままである。
     let succeeded = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) };
     ensure!(
@@ -1396,6 +1398,7 @@ fn replace_temp_file(temp_path: TempPath, destination: &Path) -> Result<()> {
     };
     // IGNORE_* フラグを渡さないのは意図的である。マージ失敗時は ACL や属性を緩めて PDF を
     // 黙って置換せず、中断しなければならない。
+    // SAFETY: 両方のパスは呼び出し中有効な NUL 終端 UTF-16 で、省略可能なポインターは null を渡す。
     let replaced = unsafe {
         ReplaceFileW(
             destination_wide.as_ptr(),
@@ -3933,10 +3936,10 @@ mod tests {
         let original_attributes = {
             let path_wide = wide_path(&path).unwrap();
             let attributes = FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN;
-            assert_ne!(
-                unsafe { SetFileAttributesW(path_wide.as_ptr(), attributes) },
-                0
-            );
+            // SAFETY: path_wide は呼び出し中有効な NUL 終端の UTF-16 パス。
+            let changed = unsafe { SetFileAttributesW(path_wide.as_ptr(), attributes) };
+            assert_ne!(changed, 0);
+            // SAFETY: 同じ NUL 終端パスを属性の取得にも使用する。
             unsafe { GetFileAttributesW(path_wide.as_ptr()) }
         };
         let expected_version = read_document_version(&path).unwrap();
@@ -3961,10 +3964,12 @@ mod tests {
             1
         );
         #[cfg(windows)]
-        assert_eq!(
-            unsafe { GetFileAttributesW(wide_path(&path).unwrap().as_ptr()) },
-            original_attributes
-        );
+        {
+            let path_wide = wide_path(&path).unwrap();
+            // SAFETY: path_wide は呼び出し中有効な NUL 終端の UTF-16 パス。
+            let current_attributes = unsafe { GetFileAttributesW(path_wide.as_ptr()) };
+            assert_eq!(current_attributes, original_attributes);
+        }
     }
 
     #[test]

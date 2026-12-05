@@ -65,6 +65,7 @@ pub(super) fn print_document(
         lpszDocName: document_name.as_ptr(),
         ..DOCINFOW::default()
     };
+    // SAFETY: device がプリンター DC を所有し、DOCINFOW と NUL 終端の名前は呼び出し中有効。
     let started = unsafe { StartDocW(device.dc(), &document_info) };
     ensure!(started > 0, "Windows printer rejected StartDoc");
 
@@ -80,11 +81,13 @@ pub(super) fn print_document(
     if let Err(error) = result {
         // StartDoc が成功した後、部分的に送信されたジョブを破棄する有効な方法は
         // AbortDoc だけである。開いたままにするとスプーラーが停止するおそれがある。
+        // SAFETY: StartDocW が成功したジョブの DC を print_context が所有している。
         unsafe {
             AbortDoc(print_context.device.dc());
         }
         return Err(error);
     }
+    // SAFETY: ページの送信を終えたジョブの DC を print_context が所有している。
     let ended = unsafe { EndDoc(print_context.device.dc()) };
     ensure!(ended > 0, "Windows printer rejected EndDoc");
     Ok(PrintOutcome::Completed)
@@ -244,18 +247,22 @@ impl PrintDevice {
             self.orientation_change_supported = false;
             return Ok(None);
         };
+        // SAFETY: PrintDlgW から受け取った DEVMODEW はロック中で、DM_ORIENTATION が有効。
         let old_value = unsafe { (*devmode_ptr).Anonymous1.Anonymous1.dmOrientation };
         let new_value = match orientation {
             PaperOrientation::Portrait => DMORIENT_PORTRAIT as i16,
             PaperOrientation::Landscape => DMORIENT_LANDSCAPE as i16,
         };
+        // SAFETY: self が所有する DEVMODEW はロック中で、dmOrientation は書き込み可能。
         unsafe {
             (*devmode_ptr).Anonymous1.Anonymous1.dmOrientation = new_value;
         }
         // 同じDEVMODEWの公開dmOrientationだけを書き換え、driver private dataには触れずに
         // ResetDCWへ渡す。hDevModeは印刷ジョブの終了まで所有し続ける。
+        // SAFETY: self が DC を所有し、DEVMODEW のメモリは呼び出しが戻るまでロックしている。
         let reset_dc = unsafe { ResetDCW(self.dc.0, devmode_ptr.cast_const()) };
         if reset_dc.is_null() {
+            // SAFETY: まだロック中の DEVMODEW に元の値を書き戻してから、対応するロックを解除する。
             unsafe {
                 (*devmode_ptr).Anonymous1.Anonymous1.dmOrientation = old_value;
                 GlobalUnlock(self.devmode.0);
@@ -268,6 +275,7 @@ impl PrintDevice {
             self.printable_area = printable_area;
             return Ok(None);
         }
+        // SAFETY: ResetDCW が戻り、同じハンドルの GlobalLock が成功している。
         unsafe {
             GlobalUnlock(self.devmode.0);
         }
@@ -308,6 +316,7 @@ fn devmode_state(handle: HGLOBAL) -> (bool, Option<PaperOrientation>) {
     let Some(devmode_ptr) = lock_devmode(handle) else {
         return (false, None);
     };
+    // SAFETY: PrintDlgW が返した DEVMODEW はロック中で、dmOrientation は DM_ORIENTATION がある場合に読む。
     let state = unsafe {
         let devmode = &*devmode_ptr;
         let supported = devmode.dmFields & DM_ORIENTATION != 0;
@@ -322,6 +331,7 @@ fn devmode_state(handle: HGLOBAL) -> (bool, Option<PaperOrientation>) {
         };
         (supported && orientation.is_some(), orientation)
     };
+    // SAFETY: 同じハンドルの GlobalLock が成功しており、読み取りは完了している。
     unsafe {
         GlobalUnlock(handle);
     }
@@ -332,6 +342,7 @@ fn lock_devmode(handle: HGLOBAL) -> Option<*mut DEVMODEW> {
     if handle.is_null() {
         return None;
     }
+    // SAFETY: 呼び出し元は PrintDlgW が返した hDevMode を保持している。
     let pointer = unsafe { GlobalLock(handle) };
     (!pointer.is_null()).then_some(pointer.cast::<DEVMODEW>())
 }
@@ -351,6 +362,7 @@ fn print_selected_pages(
             .layout
             .strips(PRINT_STRIP_BUDGET_BYTES)
             .context("printer scanline exceeds the print memory budget")?;
+        // SAFETY: StartDocW が成功したジョブの DC を context が所有し、前のページは終了済み。
         let started = unsafe { StartPage(context.device.dc()) };
         ensure!(started > 0, "Windows printer rejected StartPage");
 
@@ -384,6 +396,8 @@ fn print_selected_pages(
                 .offset_y
                 .checked_add(i32::try_from(strip.pixel_y)?)
                 .context("print destination exceeds GDI coordinates")?;
+            // SAFETY: 開始済みのページに、BITMAPINFO と同じ寸法の 32 bpp の帯を同期転送する。
+            // ピクセルの領域と BITMAPINFO は呼び出し中有効。
             let copied = unsafe {
                 StretchDIBits(
                     context.device.dc(),
@@ -404,10 +418,11 @@ fn print_selected_pages(
             // GDI はプリンタードライバーの失敗経路によって 0 または GDI_ERROR を返す
             // ため、どちらの値でも帯を拒否しなければならない。
             ensure!(
-                copied != 0 && copied != GDI_ERROR as i32,
+                copied != 0 && copied != GDI_ERROR,
                 "Windows printer rejected a page bitmap strip"
             );
         }
+        // SAFETY: StartPage に成功したページの DC を context が所有している。
         let ended = unsafe { EndPage(context.device.dc()) };
         ensure!(ended > 0, "Windows printer rejected EndPage");
     }
@@ -436,7 +451,8 @@ fn bitmap_info(pixel_width: u32, pixel_height: u32) -> Result<BITMAPINFO> {
 }
 
 fn rgba_to_bgra_in_place(pixels: &mut [u8]) {
-    for pixel in pixels.chunks_exact_mut(4) {
+    let (pixels, _) = pixels.as_chunks_mut::<4>();
+    for pixel in pixels {
         pixel.swap(0, 2);
     }
 }
@@ -461,10 +477,12 @@ fn show_print_dialog(page_count: usize) -> Result<Option<PrintDialogSelection>> 
         nCopies: 1,
         ..PRINTDLGW::default()
     };
+    // SAFETY: 初期化済みの PRINTDLGW に正しい構造体サイズを設定し、書き込み可能な参照を渡す。
     let accepted = unsafe { PrintDlgW(&mut dialog) };
     if accepted == 0 {
         free_global(dialog.hDevMode);
         free_global(dialog.hDevNames);
+        // SAFETY: 同じスレッドの PrintDlgW が失敗またはキャンセルした後に呼び出す。
         let error = unsafe { CommDlgExtendedError() };
         if error == 0 {
             return Ok(None);
@@ -511,6 +529,7 @@ fn selected_page_range(
 }
 
 fn device_cap(dc: HDC, index: i32, name: &str) -> Result<u32> {
+    // SAFETY: 呼び出し元がプリンター DC を所有し、GDI のデバイス能力インデックスを渡す。
     let value = unsafe { GetDeviceCaps(dc, index) };
     let value =
         u32::try_from(value).with_context(|| format!("printer returned an invalid {name}"))?;
@@ -520,6 +539,7 @@ fn device_cap(dc: HDC, index: i32, name: &str) -> Result<u32> {
 
 fn free_global(handle: HGLOBAL) {
     if !handle.is_null() {
+        // SAFETY: PrintDlgW が返したグローバルメモリのハンドルを、所有者が一度だけ解放する。
         unsafe {
             GlobalFree(handle);
         }
@@ -538,6 +558,7 @@ impl Drop for OwnedDevMode {
 
 impl Drop for OwnedDc {
     fn drop(&mut self) {
+        // SAFETY: PrintDlgW または ResetDCW から取得した現在の DC を self が所有している。
         unsafe {
             DeleteDC(self.0);
         }

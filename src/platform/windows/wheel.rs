@@ -23,6 +23,7 @@ pub(crate) fn line_scroll_speed(percent: u16) -> f32 {
     // 相当の通常ホイール距離に補正する。将来 winit/eframe がこの値を反映する更新を
     // 行った場合は二重適用になるため、依存更新時にこの補正を再確認すること。
     let mut lines = 0_u32;
+    // SAFETY: SPI_GETWHEELSCROLLLINES が書き込む UINT の出力先に、有効な u32 を渡す。
     let succeeded = unsafe {
         windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
             windows_sys::Win32::UI::WindowsAndMessaging::SPI_GETWHEELSCROLLLINES,

@@ -30,8 +30,8 @@ jobs:
         shell: pwsh
         run: |
           rustup set profile minimal
-          rustup toolchain install 1.92.0
-          rustup default 1.92.0
+          rustup toolchain install 1.100.0
+          rustup default 1.100.0
           rustc --version
           cargo --version
 

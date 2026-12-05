@@ -31,8 +31,8 @@ jobs:
         shell: pwsh
         run: |
           rustup set profile minimal
-          rustup toolchain install 1.92.0 --component rustfmt --component clippy
-          rustup default 1.92.0
+          rustup toolchain install 1.100.0 --component rustfmt --component clippy
+          rustup default 1.100.0
           rustc --version
           cargo --version
 
@@ -45,7 +45,13 @@ jobs:
           }
 
       - name: Check formatting
-        run: cargo fmt --check
+        run: cargo fmt --all --check
+
+      - name: Check docs and layer boundaries
+        shell: pwsh
+        run: |
+          ./scripts/check-docs.ps1
+          ./scripts/check-layers.ps1
 
       - name: Run Windows tests
         run: cargo test --locked --target x86_64-pc-windows-msvc

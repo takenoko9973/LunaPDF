@@ -2,9 +2,15 @@
 name = "lunapdf"
 version = "0.3.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.100"
 description = "A lightweight desktop PDF viewer"
 license = "AGPL-3.0-only"
+
+[package.metadata.winresource]
+OriginalFilename = "LunaPDF.exe"
+ProductName = "LunaPDF"
+FileDescription = "LunaPDF PDF viewer"
+LegalCopyright = "Copyright © 2026 LunaPDF contributors"
 
 [dependencies]
 anyhow = "1.0.103"
@@ -53,12 +59,15 @@ font-kit = { version = "0.14.3", default-features = false, features = [
 [build-dependencies]
 winresource = "0.1.31"
 
-[package.metadata.winresource]
-OriginalFilename = "LunaPDF.exe"
-ProductName = "LunaPDF"
-FileDescription = "LunaPDF PDF viewer"
-LegalCopyright = "Copyright © 2026 LunaPDF contributors"
-
+[lints.clippy]
+dbg_macro = "warn"
+large_enum_variant = "warn"
+needless_collect = "warn"
+redundant_clone = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
 
 [profile.release]
+codegen-units = 1
+lto = "thin"
 strip = "symbols"
