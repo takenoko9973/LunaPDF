@@ -388,7 +388,7 @@ impl PrototypeApp {
                 visible_viewport.min.y..visible_viewport.max.y,
                 visible_viewport.height(),
             );
-            if !tab.fit_render_is_debounced() {
+            if tab.tile_state.fit_render_deadline.is_none() {
                 let mut requests = Vec::new();
                 for page_index in wanted_pages.clone() {
                     let Some(placement) = layout.placement(page_index) else {
@@ -643,7 +643,7 @@ impl PrototypeApp {
                 page_content_rect.size(),
             );
             page_screen_rect = Some(screen_rect);
-            if !tab.fit_render_is_debounced() {
+            if tab.tile_state.fit_render_deadline.is_none() {
                 let page_bounds = &tab
                     .info
                     .as_ref()
@@ -961,13 +961,13 @@ impl PrototypeApp {
         {
             // ペイン内選択が変わって画面から外れた文書だけを取り消す。フォーカスだけが
             // 変わった反対側ペインの可視要求は残す。
-            self.documents[previous_visible].cancel_rendering_requests();
-            self.documents[previous_visible].fit_render_deadline = None;
-            self.documents[previous_visible].invalidate_text_snapshots();
-            self.documents[previous_visible].invalidate_annotation_pages();
-            let generation = self.documents[previous_visible].search.interrupt();
-            let _queued = self.documents[previous_visible]
-                .send(DocumentCommand::SetSearchGeneration(generation));
+            let tab = &mut self.documents[previous_visible];
+            tab.tile_state.cancel_requests(tab.service.as_ref());
+            tab.tile_state.fit_render_deadline = None;
+            tab.invalidate_text_snapshots();
+            tab.invalidate_annotation_pages();
+            let generation = tab.search.interrupt();
+            let _queued = tab.send(DocumentCommand::SetSearchGeneration(generation));
         }
 
         self.sync_pane_viewports();

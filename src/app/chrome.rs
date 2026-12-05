@@ -656,7 +656,7 @@ impl PrototypeApp {
                                 }
                             }
                             let current_tile = tab
-                                .tiles
+                                .tile_state.cache
                                 .values()
                                 .find(|cached| cached.tile.page_index == tab.view.current_page);
                             if let Some(cached) = current_tile {

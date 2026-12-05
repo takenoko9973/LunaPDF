@@ -777,10 +777,10 @@ impl PrototypeApp {
             .enumerate()
             .map(|(index, document)| {
                 let containers = ContainerCounts {
-                    tiles: document.tiles.len(),
-                    pending_tiles: document.pending_tiles.len(),
-                    wanted_tiles: document.wanted_tiles.len(),
-                    visible_tiles: document.visible_tiles.len(),
+                    tiles: document.tile_state.cache.len(),
+                    pending_tiles: document.tile_state.pending.len(),
+                    wanted_tiles: document.tile_state.wanted.len(),
+                    visible_tiles: document.tile_state.visible.len(),
                     thumbnails: document.thumbnails.len(),
                     pending_thumbnails: document.pending_thumbnails.len(),
                     text_snapshots: document.text_snapshots.len(),
@@ -862,16 +862,13 @@ impl PrototypeApp {
                         .info
                         .as_ref()
                         .is_some_and(|info| info.page_bounds.is_empty());
-                    let has_visible_request = !document.visible_tiles.is_empty();
-                    let has_pending_visible_request = document
-                        .visible_tiles
+                    let tile_state = &document.tile_state;
+                    let has_visible_request = !tile_state.visible.is_empty();
+                    let has_pending_visible_request = tile_state
+                        .visible
                         .iter()
-                        .any(|key| document.pending_tiles.contains_key(key));
-                    let has_visible_result = !document.visible_tiles.is_empty()
-                        && document
-                            .visible_tiles
-                            .iter()
-                            .all(|key| document.tiles.contains_key(key));
+                        .any(|key| tile_state.pending.contains_key(key));
+                    let has_visible_result = tile_state.has_complete_visible_tiles();
                     DisplayReadiness {
                         unavailable,
                         render: document.initial_display_render,

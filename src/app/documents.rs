@@ -52,12 +52,7 @@ impl DocumentTab {
             outline: None,
             outline_requested: false,
             outline_in_flight: false,
-            tiles: rendering::TileCache::default(),
-            pending_tiles: HashMap::new(),
-            wanted_tiles: HashSet::new(),
-            visible_tiles: HashSet::new(),
-            last_complete_tile_identities: HashMap::new(),
-            fit_render_deadline: None,
+            tile_state: DocumentTileState::new(),
             text_snapshots: HashMap::new(),
             pending_text_snapshots: HashSet::new(),
             failed_text_snapshots: HashSet::new(),
@@ -121,7 +116,7 @@ impl DocumentTab {
             return true;
         }
         let page_display_work = [
-            !self.pending_tiles.is_empty(),
+            !self.tile_state.pending.is_empty(),
             !self.pending_text_snapshots.is_empty(),
             !self.pending_annotation_pages.is_empty(),
             !self.pending_thumbnails.is_empty(),
@@ -157,9 +152,7 @@ impl DocumentTab {
         // クローズと復旧操作を利用可能にする。
         self.cancel_highlight_index_work();
         self.pending_highlight_refresh_page = None;
-        self.pending_tiles.clear();
-        self.wanted_tiles.clear();
-        self.visible_tiles.clear();
+        self.tile_state.clear_requests();
         self.pending_text_snapshots.clear();
         self.wanted_text_snapshots.clear();
         self.pending_edits = 0;
@@ -203,7 +196,7 @@ impl DocumentTab {
         self.invalidate_rendering();
         self.invalidate_text_snapshots();
         self.invalidate_annotation_pages();
-        self.tiles.clear();
+        self.tile_state.cache.clear();
         self.continuous_layout = ContinuousLayoutCache::default();
         self.thumbnail_generation = self.thumbnail_generation.wrapping_add(1);
         self.pending_thumbnails.clear();
@@ -303,38 +296,19 @@ impl DocumentTab {
     // ページタイルの要求・取り消し・表示結果の保持
     // =================================================================
     pub(super) fn prepare_tiles(&mut self, requests: Vec<TileRequest>) {
-        let wanted_tiles = requests
-            .iter()
-            .map(|request| TileCacheKey::from_request(self.document_id, request))
-            .collect::<HashSet<_>>();
-        let visible_tiles = requests
-            .iter()
-            .filter(|request| request.priority == RenderPriority::Visible)
-            .map(|request| TileCacheKey::from_request(self.document_id, request))
-            .collect::<HashSet<_>>();
-        let canceled_keys = self
-            .pending_tiles
-            .keys()
-            .filter(|key| !wanted_tiles.contains(key))
-            .copied()
-            .collect::<Vec<_>>();
-        for key in canceled_keys {
-            if let Some(request) = self.pending_tiles.remove(&key) {
-                self.cancel_render(&request);
-            }
-        }
-        self.wanted_tiles = wanted_tiles;
-        self.visible_tiles = visible_tiles;
-        self.remember_complete_visible_tiles();
+        let tile_state = &mut self.tile_state;
+        let service = self.service.as_ref();
+        tile_state.update_requests(self.document_id, &requests, service);
 
         #[cfg(debug_assertions)]
         {
-            let cache_hit = self
-                .visible_tiles
+            let cache_hit = tile_state
+                .visible
                 .iter()
-                .any(|key| self.tiles.contains_key(key));
-            let prefetch_used = self.visible_tiles.iter().any(|key| {
-                self.tiles
+                .any(|key| tile_state.cache.contains_key(key));
+            let prefetch_used = tile_state.visible.iter().any(|key| {
+                tile_state
+                    .cache
                     .get(key)
                     .is_some_and(|cached| cached.was_prefetched)
             });
@@ -343,79 +317,22 @@ impl DocumentTab {
                 cache_hit,
                 prefetch_used,
             );
-            if !self.visible_tiles.is_empty()
-                && self
-                    .visible_tiles
-                    .iter()
-                    .all(|key| self.tiles.contains_key(key))
+            if tile_state.has_complete_visible_tiles()
                 && self.initial_display_render == diagnostics::DisplayRenderState::Pending
             {
                 self.initial_display_render = diagnostics::DisplayRenderState::Succeeded;
             }
         }
 
-        for request in requests {
-            let key = TileCacheKey::from_request(self.document_id, &request);
-            if self.tiles.contains_key(&key) {
-                continue;
-            }
-            // enum の小さい順位ほど優先度が高い。同じタイルがより緊急なビューポート
-            // クラスへ移った場合だけ再キューする。
-            if let Some(pending) = self.pending_tiles.get(&key)
-                && request.priority >= pending.priority
-            {
-                continue;
-            }
-            let queued = self.send(DocumentCommand::RenderTile(request));
-            if queued {
-                self.pending_tiles.insert(key, request);
-            }
-        }
-    }
-
-    pub(super) fn remember_complete_visible_tiles(&mut self) {
-        if !self.visible_tiles.is_empty()
-            && self
-                .visible_tiles
-                .iter()
-                .all(|key| self.tiles.contains_key(key))
-        {
-            for key in &self.visible_tiles {
-                self.last_complete_tile_identities
-                    .insert(key.page_index, TileRenderIdentity::from_key(*key));
-            }
-        }
+        tile_state.queue_requests(self.document_id, requests, service);
     }
 
     pub(super) fn invalidate_rendering(&mut self) -> usize {
-        self.fit_render_deadline = None;
-        self.view.generation = self.view.generation.wrapping_add(1);
         #[cfg(debug_assertions)]
         {
             self.initial_display_render = diagnostics::DisplayRenderState::Pending;
         }
-        self.cancel_rendering_requests()
-    }
-
-    pub(super) fn cancel_rendering_requests(&mut self) -> usize {
-        let pending = self
-            .pending_tiles
-            .drain()
-            .map(|(_, request)| request)
-            .collect::<Vec<_>>();
-        let canceled_count = pending.len();
-        for request in pending {
-            self.cancel_render(&request);
-        }
-        self.wanted_tiles.clear();
-        self.visible_tiles.clear();
-        canceled_count
-    }
-
-    fn cancel_render(&self, request: &TileRequest) {
-        if let Some(service) = &self.service {
-            service.cancel_render(request);
-        }
+        self.tile_state.invalidate(self.service.as_ref())
     }
 
     // =================================================================
@@ -760,6 +677,122 @@ impl DocumentTab {
     }
 }
 
+impl DocumentTileState {
+    fn new() -> Self {
+        Self {
+            cache: rendering::TileCache::default(),
+            pending: HashMap::new(),
+            wanted: HashSet::new(),
+            visible: HashSet::new(),
+            last_complete_tile_identities: HashMap::new(),
+            generation: 1,
+            fit_render_deadline: None,
+        }
+    }
+
+    // =================================================================
+    // 可視範囲に合わせたタイル要求
+    // =================================================================
+    fn update_requests(
+        &mut self,
+        document_id: u64,
+        requests: &[TileRequest],
+        service: Option<&DocumentService>,
+    ) {
+        let wanted_tiles = requests
+            .iter()
+            .map(|request| TileCacheKey::from_request(document_id, request))
+            .collect::<HashSet<_>>();
+        let visible_tiles = requests
+            .iter()
+            .filter(|request| request.priority == RenderPriority::Visible)
+            .map(|request| TileCacheKey::from_request(document_id, request))
+            .collect::<HashSet<_>>();
+        self.pending.retain(|key, request| {
+            if wanted_tiles.contains(key) {
+                return true;
+            }
+            if let Some(service) = service {
+                service.cancel_render(request);
+            }
+            false
+        });
+        self.wanted = wanted_tiles;
+        self.visible = visible_tiles;
+        self.remember_complete_visible_tiles();
+    }
+
+    fn queue_requests(
+        &mut self,
+        document_id: u64,
+        requests: Vec<TileRequest>,
+        service: Option<&DocumentService>,
+    ) {
+        let Some(service) = service else {
+            return;
+        };
+        for request in requests {
+            let key = TileCacheKey::from_request(document_id, &request);
+            if self.cache.contains_key(&key) {
+                continue;
+            }
+            // enum の小さい順位ほど優先度が高い。同じタイルがより緊急なビューポート
+            // クラスへ移った場合だけ再キューする。
+            if let Some(pending) = self.pending.get(&key)
+                && request.priority >= pending.priority
+            {
+                continue;
+            }
+            let queued = service.send(DocumentCommand::RenderTile(request));
+            if queued {
+                self.pending.insert(key, request);
+            }
+        }
+    }
+
+    // =================================================================
+    // タイル要求の無効化と取消
+    // =================================================================
+    fn invalidate(&mut self, service: Option<&DocumentService>) -> usize {
+        self.fit_render_deadline = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.cancel_requests(service)
+    }
+
+    pub(super) fn cancel_requests(&mut self, service: Option<&DocumentService>) -> usize {
+        let canceled_count = self.pending.len();
+        if let Some(service) = service {
+            for request in self.pending.values() {
+                service.cancel_render(request);
+            }
+        }
+        self.clear_requests();
+        canceled_count
+    }
+
+    fn clear_requests(&mut self) {
+        self.pending.clear();
+        self.wanted.clear();
+        self.visible.clear();
+    }
+
+    // =================================================================
+    // 表示できる描画結果の判定と保持
+    // =================================================================
+    pub(super) fn has_complete_visible_tiles(&self) -> bool {
+        !self.visible.is_empty() && self.visible.iter().all(|key| self.cache.contains_key(key))
+    }
+
+    pub(super) fn remember_complete_visible_tiles(&mut self) {
+        if self.has_complete_visible_tiles() {
+            for key in &self.visible {
+                self.last_complete_tile_identities
+                    .insert(key.page_index, TileRenderIdentity::from_key(*key));
+            }
+        }
+    }
+}
+
 impl PrototypeApp {
     // =================================================================
     // 文書を開く操作と外部からの要求
@@ -870,7 +903,7 @@ impl PrototypeApp {
             match event {
                 Ok(paths) => {
                     external_request_received = true;
-                    self.cancel_bulk_close_for_external_open();
+                    self.close_flow.cancel_bulk_for_external_open();
                     for path in paths {
                         self.open_document(path);
                     }
@@ -891,7 +924,7 @@ impl PrototypeApp {
     // 保存と印刷
     // =================================================================
     pub(super) fn save(&mut self) {
-        if self.close_flow_active() {
+        if self.close_flow.is_active() {
             return;
         }
         let Some(tab) = self.active_tab_mut() else {
@@ -932,7 +965,7 @@ impl PrototypeApp {
     pub(super) fn can_print(&self) -> bool {
         // ネイティブダイアログは文書ワーカー上で動くため、オープン、保存、印刷、終了確認、
         // ワーカー不在は排他的に扱う。
-        !self.close_flow_active()
+        !self.close_flow.is_active()
             && self
                 .active_index()
                 .is_some_and(|index| self.documents[index].can_print())
@@ -1015,7 +1048,7 @@ impl PrototypeApp {
             return;
         };
 
-        for key in self.documents[index].tiles.keys() {
+        for key in self.documents[index].tile_state.cache.keys() {
             self.gpu_lru.remove(&key);
         }
         let thumbnail_keys = self.documents[index]

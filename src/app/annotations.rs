@@ -31,7 +31,7 @@ impl PrototypeApp {
     }
 
     pub(super) fn create_highlight(&mut self) {
-        if self.close_flow_active() {
+        if self.close_flow.is_active() {
             return;
         }
         let Some(tab) = self.active_tab_mut() else {
@@ -422,7 +422,7 @@ impl PrototypeApp {
     // 編集の取り消し
     // =================================================================
     pub(super) fn can_undo(&self) -> bool {
-        if self.close_flow_active() {
+        if self.close_flow.is_active() {
             return false;
         }
         let Some(index) = self.active_index() else {

@@ -385,7 +385,7 @@ fn external_resume_opened_event_rebuilds_suspended_document_state() {
         }],
     );
     let old_search_generation = tab.search.generation;
-    let old_view_generation = tab.view.generation;
+    let old_view_generation = tab.tile_state.generation;
     let old_thumbnail_generation = tab.thumbnail_generation;
     let old_highlight_generation = tab.highlight_index.generation;
     tab.suspend();
@@ -410,7 +410,7 @@ fn external_resume_opened_event_rebuilds_suspended_document_state() {
     assert!(tab.annotation_pages.is_empty());
     assert!(tab.search.pages().is_empty());
     assert_ne!(tab.search.generation, old_search_generation);
-    assert_ne!(tab.view.generation, old_view_generation);
+    assert_ne!(tab.tile_state.generation, old_view_generation);
     assert_ne!(tab.thumbnail_generation, old_thumbnail_generation);
     assert_ne!(tab.highlight_index.generation, old_highlight_generation);
     assert!(
@@ -891,7 +891,7 @@ fn reload_success_clamps_page_clears_outline_selection_search_and_advances_gener
     });
     let search_generation = tab.search.generation;
     let selection_generation = tab.selection_generation;
-    let render_generation = tab.view.generation;
+    let render_generation = tab.tile_state.generation;
     let thumbnail_generation = tab.thumbnail_generation;
 
     tab.prepare_for_external_reload(2);
@@ -908,7 +908,7 @@ fn reload_success_clamps_page_clears_outline_selection_search_and_advances_gener
     assert_eq!(tab.search.query, "needle");
     assert_ne!(tab.search.generation, search_generation);
     assert_ne!(tab.selection_generation, selection_generation);
-    assert_ne!(tab.view.generation, render_generation);
+    assert_ne!(tab.tile_state.generation, render_generation);
     assert_ne!(tab.thumbnail_generation, thumbnail_generation);
 }
 

@@ -36,7 +36,7 @@ impl PrototypeApp {
             return;
         };
         if document.has_unsaved_changes() {
-            self.close_confirmation = Some(CloseConfirmation {
+            self.close_flow.close_confirmation = Some(CloseConfirmation {
                 scope: CloseScope::Tab,
                 path: self.tabs.tabs()[index].path().to_path_buf(),
                 save_in_flight: false,
@@ -54,13 +54,13 @@ impl PrototypeApp {
     }
 
     pub(super) fn request_close_all(&mut self) {
-        if self.window_close_pending || self.close_confirmation.is_some() {
+        if self.close_flow.window_close_pending || self.close_flow.close_confirmation.is_some() {
             return;
         }
         if self.focus_blocking_annotation_editor(None) {
             return;
         }
-        self.close_all_pending = true;
+        self.close_flow.close_all_pending = true;
         self.prompt_next_close_all_document();
     }
 
@@ -75,12 +75,13 @@ impl PrototypeApp {
             .enumerate()
             .find(|(index, document)| {
                 let path = self.tabs.tabs()[*index].path();
-                document.has_unsaved_changes() && !self.approved_window_documents.contains(path)
+                document.has_unsaved_changes()
+                    && !self.close_flow.approved_window_documents.contains(path)
             })
             .map(|(index, _)| self.tabs.tabs()[index].path().to_path_buf());
 
         if let Some(path) = next_path {
-            self.close_confirmation = Some(CloseConfirmation {
+            self.close_flow.close_confirmation = Some(CloseConfirmation {
                 scope: CloseScope::AllTabs,
                 path,
                 save_in_flight: false,
@@ -91,8 +92,8 @@ impl PrototypeApp {
         while !self.documents.is_empty() {
             self.close_tab_now(self.documents.len() - 1);
         }
-        self.approved_window_documents.clear();
-        self.close_all_pending = false;
+        self.close_flow.approved_window_documents.clear();
+        self.close_flow.close_all_pending = false;
         self.status = "すべてのタブを閉じました".to_owned();
     }
 
@@ -137,7 +138,7 @@ impl PrototypeApp {
             return false;
         }
         let was_restoring = self.documents[index].restoring_from_session;
-        for key in self.documents[index].tiles.keys() {
+        for key in self.documents[index].tile_state.cache.keys() {
             self.gpu_lru.remove(&key);
         }
         for key in self.documents[index].thumbnails.keys() {
@@ -217,20 +218,16 @@ impl PrototypeApp {
     }
 
     pub(super) fn can_restore_closed_tab(&self) -> bool {
-        !self.closed_tabs.is_empty() && !self.close_flow_active()
+        !self.closed_tabs.is_empty() && !self.close_flow.is_active()
     }
 
     // =================================================================
     // ウィンドウのクローズとセッションの保存
     // =================================================================
-    pub(super) fn close_flow_active(&self) -> bool {
-        self.window_close_pending || self.close_all_pending || self.close_confirmation.is_some()
-    }
-
     pub(super) fn has_document_modal(&self) -> bool {
-        self.close_confirmation.is_some()
+        self.close_flow.close_confirmation.is_some()
             || self.discard_reload_confirmation.is_some()
-            || self.session_close_failure.is_some()
+            || self.close_flow.session_close_failure.is_some()
     }
 
     fn close_waits_for_document_operations(&self) -> bool {
@@ -238,49 +235,21 @@ impl PrototypeApp {
     }
 
     pub(super) fn resume_pending_closes(&mut self, context: &egui::Context) {
-        if !self.window_close_pending && !self.close_all_pending {
+        if !self.close_flow.window_close_pending && !self.close_flow.close_all_pending {
             return;
         }
-        if self.close_confirmation.is_some() || self.close_waits_for_document_operations() {
+        if self.close_flow.close_confirmation.is_some()
+            || self.close_waits_for_document_operations()
+        {
             return;
         }
-        if self.window_close_pending && self.session_close_failure.is_none() {
+        if self.close_flow.window_close_pending && self.close_flow.session_close_failure.is_none() {
             self.prompt_next_window_document(context);
         }
         // ウィンドウの終了処理が確認を開いたときは、全タブを閉じる処理を待たせる。
-        if self.close_all_pending && self.close_confirmation.is_none() {
+        if self.close_flow.close_all_pending && self.close_flow.close_confirmation.is_none() {
             self.prompt_next_close_all_document();
         }
-    }
-
-    pub(super) fn cancel_bulk_close_for_external_open(&mut self) {
-        let bulk_confirmation = self
-            .close_confirmation
-            .as_ref()
-            .is_some_and(|confirmation| confirmation.scope != CloseScope::Tab);
-        let bulk_close_in_progress = [
-            self.window_close_pending,
-            self.close_all_pending,
-            bulk_confirmation,
-            self.allow_window_close,
-            self.session_close_failure.is_some(),
-        ]
-        .into_iter()
-        .any(|active| active);
-        if !bulk_close_in_progress {
-            return;
-        }
-
-        // 追加の起動要求は「アプリを使い続ける」意図である。保存中の処理自体は
-        // 完了させるが、その結果から終了シーケンスを再開させない。
-        if bulk_confirmation {
-            self.close_confirmation = None;
-        }
-        self.approved_window_documents.clear();
-        self.allow_window_close = false;
-        self.window_close_pending = false;
-        self.close_all_pending = false;
-        self.session_close_failure = None;
     }
 
     pub(super) fn handle_window_close(&mut self, context: &egui::Context, suppress_close: bool) {
@@ -299,22 +268,22 @@ impl PrototypeApp {
             context.send_viewport_cmd(ViewportCommand::CancelClose);
             return;
         }
-        if self.allow_window_close {
+        if self.close_flow.allow_window_close {
             return;
         }
         context.send_viewport_cmd(ViewportCommand::CancelClose);
         if self.focus_blocking_annotation_editor(None) {
-            self.window_close_pending = false;
+            self.close_flow.window_close_pending = false;
             return;
         }
-        self.window_close_pending = true;
-        if self.close_confirmation.is_none() {
+        self.close_flow.window_close_pending = true;
+        if self.close_flow.close_confirmation.is_none() {
             self.prompt_next_window_document(context);
         }
     }
 
     pub(super) fn prompt_next_window_document(&mut self, context: &egui::Context) {
-        if self.session_close_failure.is_some() {
+        if self.close_flow.session_close_failure.is_some() {
             return;
         }
         if self.close_waits_for_document_operations() {
@@ -334,12 +303,13 @@ impl PrototypeApp {
             .enumerate()
             .find(|(index, document)| {
                 let path = self.tabs.tabs()[*index].path();
-                document.has_unsaved_changes() && !self.approved_window_documents.contains(path)
+                document.has_unsaved_changes()
+                    && !self.close_flow.approved_window_documents.contains(path)
             })
             .map(|(index, _)| self.tabs.tabs()[index].path().to_path_buf());
 
         if let Some(path) = next_path {
-            self.close_confirmation = Some(CloseConfirmation {
+            self.close_flow.close_confirmation = Some(CloseConfirmation {
                 scope: CloseScope::Window,
                 path,
                 save_in_flight: false,
@@ -365,19 +335,19 @@ impl PrototypeApp {
             ));
         }
         if !save_failures.is_empty() {
-            self.session_close_failure = Some(save_failures.join("\n"));
+            self.close_flow.session_close_failure = Some(save_failures.join("\n"));
             self.status = "終了時の保存に失敗しました。終了方法を選択してください".to_owned();
             return;
         }
 
-        self.allow_window_close = true;
-        self.window_close_pending = false;
-        self.close_confirmation = None;
+        self.close_flow.allow_window_close = true;
+        self.close_flow.window_close_pending = false;
+        self.close_flow.close_confirmation = None;
         context.send_viewport_cmd(ViewportCommand::Close);
     }
 
     pub(super) fn session_close_failure_dialog(&mut self, context: &egui::Context) {
-        let Some(message) = self.session_close_failure.clone() else {
+        let Some(message) = self.close_flow.session_close_failure.clone() else {
             return;
         };
         let modal = egui::Modal::new(Id::new("session-save-close-failure")).show(context, |ui| {
@@ -416,21 +386,21 @@ impl PrototypeApp {
         message: String,
         context: &egui::Context,
     ) {
-        self.session_close_failure = None;
+        self.close_flow.session_close_failure = None;
         match decision {
             SessionCloseDecision::Retry => self.prompt_next_window_document(context),
             SessionCloseDecision::ExitWithoutSession => {
                 // この明示的な選択だけが、通常のクローズで必要なアトミックな保存なしに終了
                 // できる経路である。
-                self.allow_window_close = true;
-                self.window_close_pending = false;
-                self.close_confirmation = None;
+                self.close_flow.allow_window_close = true;
+                self.close_flow.window_close_pending = false;
+                self.close_flow.close_confirmation = None;
                 context.send_viewport_cmd(ViewportCommand::Close);
             }
             SessionCloseDecision::Cancel => {
-                self.approved_window_documents.clear();
-                self.allow_window_close = false;
-                self.window_close_pending = false;
+                self.close_flow.approved_window_documents.clear();
+                self.close_flow.allow_window_close = false;
+                self.close_flow.window_close_pending = false;
                 self.error = Some(message);
                 self.status = "Close canceled".to_owned();
             }
@@ -473,7 +443,7 @@ impl PrototypeApp {
     }
 
     pub(super) fn close_confirmation_dialog(&mut self, context: &egui::Context) {
-        let Some(confirmation) = &self.close_confirmation else {
+        let Some(confirmation) = &self.close_flow.close_confirmation else {
             return;
         };
         let file_name = confirmation
@@ -517,7 +487,7 @@ impl PrototypeApp {
     }
 
     fn apply_close_decision(&mut self, decision: CloseDecision, context: &egui::Context) {
-        let Some(confirmation) = &self.close_confirmation else {
+        let Some(confirmation) = &self.close_flow.close_confirmation else {
             return;
         };
         let scope = confirmation.scope;
@@ -531,7 +501,7 @@ impl PrototypeApp {
                     .iter()
                     .position(|tab| tab.path() == path.as_path())
                 else {
-                    self.close_confirmation = None;
+                    self.close_flow.close_confirmation = None;
                     return;
                 };
                 if self.documents[index].is_saving() {
@@ -546,7 +516,7 @@ impl PrototypeApp {
                 if queued {
                     self.documents[index].save_in_flight = true;
                     self.documents[index].state = DocumentState::Saving;
-                    if let Some(confirmation) = &mut self.close_confirmation {
+                    if let Some(confirmation) = &mut self.close_flow.close_confirmation {
                         confirmation.save_in_flight = true;
                     }
                     self.status = "Saving PDF before close…".to_owned();
@@ -558,32 +528,32 @@ impl PrototypeApp {
                 }
             }
             CloseDecision::Discard => {
-                self.close_confirmation = None;
+                self.close_flow.close_confirmation = None;
                 match scope {
                     CloseScope::Tab => self.close_tab_by_path(&path),
                     CloseScope::AllTabs => {
-                        self.approved_window_documents.insert(path);
+                        self.close_flow.approved_window_documents.insert(path);
                         self.prompt_next_close_all_document();
                     }
                     CloseScope::Window => {
-                        self.approved_window_documents.insert(path);
+                        self.close_flow.approved_window_documents.insert(path);
                         self.prompt_next_window_document(context);
                     }
                 }
             }
             CloseDecision::Cancel => {
-                self.close_confirmation = None;
-                self.approved_window_documents.clear();
-                self.allow_window_close = false;
-                self.window_close_pending = false;
-                self.close_all_pending = false;
+                self.close_flow.close_confirmation = None;
+                self.close_flow.approved_window_documents.clear();
+                self.close_flow.allow_window_close = false;
+                self.close_flow.window_close_pending = false;
+                self.close_flow.close_all_pending = false;
                 self.status = "閉じる操作をキャンセルしました".to_owned();
             }
         }
     }
 
     pub(super) fn finish_save_for_close(&mut self, path: &Path, context: &egui::Context) {
-        let Some(confirmation) = &self.close_confirmation else {
+        let Some(confirmation) = &self.close_flow.close_confirmation else {
             return;
         };
         let save_matches = confirmation.save_in_flight && confirmation.path == path;
@@ -592,17 +562,57 @@ impl PrototypeApp {
         }
 
         let scope = confirmation.scope;
-        self.close_confirmation = None;
+        self.close_flow.close_confirmation = None;
         match scope {
-            CloseScope::Tab => self.saved_tab_to_close = Some(path.to_path_buf()),
+            CloseScope::Tab => self.close_flow.saved_tab_to_close = Some(path.to_path_buf()),
             CloseScope::AllTabs => {
-                self.approved_window_documents.insert(path.to_path_buf());
+                self.close_flow
+                    .approved_window_documents
+                    .insert(path.to_path_buf());
                 self.prompt_next_close_all_document();
             }
             CloseScope::Window => {
-                self.approved_window_documents.insert(path.to_path_buf());
+                self.close_flow
+                    .approved_window_documents
+                    .insert(path.to_path_buf());
                 self.prompt_next_window_document(context);
             }
         }
+    }
+}
+
+impl CloseFlowState {
+    pub(super) fn is_active(&self) -> bool {
+        self.window_close_pending || self.close_all_pending || self.close_confirmation.is_some()
+    }
+
+    pub(super) fn cancel_bulk_for_external_open(&mut self) {
+        let bulk_confirmation = self
+            .close_confirmation
+            .as_ref()
+            .is_some_and(|confirmation| confirmation.scope != CloseScope::Tab);
+        let bulk_close_in_progress = [
+            self.window_close_pending,
+            self.close_all_pending,
+            bulk_confirmation,
+            self.allow_window_close,
+            self.session_close_failure.is_some(),
+        ]
+        .into_iter()
+        .any(|active| active);
+        if !bulk_close_in_progress {
+            return;
+        }
+
+        // 追加の起動要求は「アプリを使い続ける」意図である。保存中の処理自体は
+        // 完了させるが、その結果から終了シーケンスを再開させない。
+        if bulk_confirmation {
+            self.close_confirmation = None;
+        }
+        self.approved_window_documents.clear();
+        self.allow_window_close = false;
+        self.window_close_pending = false;
+        self.close_all_pending = false;
+        self.session_close_failure = None;
     }
 }

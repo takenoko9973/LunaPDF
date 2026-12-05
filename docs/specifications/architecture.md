@@ -13,6 +13,8 @@ LunaPDF は、複数の PDF をタブで扱うデスクトップアプリであ�
 
 Application の各機能は子モジュールが調停する。[文書操作](../../src/app/documents.rs) はワーカーの要求を送り、[イベント処理](../../src/app/events.rs) は結果を受け取る。[外部変更](../../src/app/external_changes.rs)、[セッションと設定](../../src/app/session.rs)、[終了処理](../../src/app/close.rs) は文書とアプリのライフサイクルを扱う。[注釈](../../src/app/annotations.rs)、[メニュー・ツールバー・タブ・サイドバー](../../src/app/chrome.rs)、[文書ペイン](../../src/app/document_view.rs)、[ナビゲーション](../../src/app/navigation.rs)、[診断](../../src/app/diagnostics.rs) はそれぞれの操作と状態を調停する。
 
+文書ごとの `DocumentTileState` は、タイルキャッシュ、描画要求、直近に揃った可視タイルの識別情報、描画世代、Fit 表示の描画待機期限を管理する。GPU の LRU 予算はアプリ全体で共有する。`CloseFlowState` は、タブを閉じる確認、一括終了とウィンドウ終了の進行、終了時のセッション保存失敗をアプリ単位で管理する。
+
 Application が Domain、UI、Infrastructure を利用し、UI と Infrastructure は必要な Domain 型を参照する。Domain から各層への逆向きの依存は持たせない。[`src/render/`](../../src/render/) は連続表示のページ配置、タイル分割、キャッシュの計算を担い、Application が利用する。ページ配置とタイル分割は Domain の幾何型を使い、GPU テクスチャの管理は Application が担う。
 
 ## PDF エンジンと描画

@@ -189,7 +189,7 @@ pub(super) fn tile_requests_for_page(
             zoom: tab.view.zoom,
             pixels_per_point,
             scale,
-            generation: tab.view.generation,
+            generation: tab.tile_state.generation,
             expected_revision: revision,
             spec,
             priority,
@@ -293,7 +293,7 @@ pub(super) fn transition_tile_requests_for_page(
                 zoom: tab.view.zoom,
                 pixels_per_point,
                 scale,
-                generation: tab.view.generation,
+                generation: tab.tile_state.generation,
                 expected_revision: revision,
                 spec,
                 priority,
@@ -461,22 +461,24 @@ pub(super) fn paint_page_tiles(
         ui.painter()
             .rect_filled(screen_rect, 2.0, Color32::from_gray(245));
     }
+    let tile_state = &mut tab.tile_state;
     let mut exact_visible_total = 0;
     let mut exact_visible_cached = 0;
-    for key in tab
-        .visible_tiles
+    for key in tile_state
+        .visible
         .iter()
         .filter(|key| key.page_index == page_index)
     {
         exact_visible_total += 1;
-        exact_visible_cached += usize::from(tab.tiles.contains_key(key));
+        exact_visible_cached += usize::from(tile_state.cache.contains_key(key));
     }
     let exact_visible_already_complete =
         exact_visible_total > 0 && exact_visible_cached == exact_visible_total;
     let provisional_keys = if !page_intersects_clip || exact_visible_already_complete {
         Vec::new()
     } else {
-        tab.last_complete_tile_identities
+        tile_state
+            .last_complete_tile_identities
             .get(&page_index)
             .copied()
             .filter(|identity| {
@@ -485,7 +487,8 @@ pub(super) fn paint_page_tiles(
                     .is_some_and(|info| info.revision == identity.revision)
             })
             .map(|identity| {
-                tab.tiles
+                tile_state
+                    .cache
                     .provisional_tile_keys(identity, screen_rect, clip_rect)
             })
             .unwrap_or_default()
@@ -493,7 +496,7 @@ pub(super) fn paint_page_tiles(
     let mut provisional_painted = false;
     for key in provisional_keys {
         let retained = gpu_lru.touch(&key);
-        if retained && let Some(cached) = tab.tiles.get(&key) {
+        if retained && let Some(cached) = tile_state.cache.get(&key) {
             // PageViewport は正規化ページ空間を介してデバイスピクセルを対応付けるため、
             // ここでは古い DPI でも安全で、下で正確なタイルに置き換えられる。
             PageViewport::paint_tile(ui, screen_rect, &cached.texture, &cached.tile);
@@ -501,8 +504,8 @@ pub(super) fn paint_page_tiles(
         }
     }
 
-    let mut exact_keys = tab
-        .wanted_tiles
+    let mut exact_keys = tile_state
+        .wanted
         .iter()
         .filter(|key| key.page_index == page_index)
         .copied()
@@ -514,17 +517,17 @@ pub(super) fn paint_page_tiles(
     let mut exact_available = false;
     for key in exact_keys {
         let retained = gpu_lru.touch(&key);
-        if retained && let Some(cached) = tab.tiles.get(&key) {
+        if retained && let Some(cached) = tile_state.cache.get(&key) {
             if screen_rect_for_tile(screen_rect, &cached.tile).intersects(clip_rect) {
                 PageViewport::paint_tile(ui, screen_rect, &cached.texture, &cached.tile);
             }
             exact_available = true;
             #[cfg(debug_assertions)]
-            if tab.visible_tiles.contains(&key) {
+            if tile_state.visible.contains(&key) {
                 exact_visible_painted_count += 1;
                 // 先読みタイルが遷移に使われた後の再訪は、別の先読み利用ではなく
                 // 通常のキャッシュヒットとして扱う。
-                if let Some(cached) = tab.tiles.get_mut(&key) {
+                if let Some(cached) = tile_state.cache.get_mut(&key) {
                     cached.was_prefetched = false;
                 }
             }
@@ -609,7 +612,7 @@ impl PrototypeApp {
                 .iter_mut()
                 .find(|document| document.document_id == key.document_id)
             {
-                document.tiles.remove(&key);
+                document.tile_state.cache.remove(&key);
             }
         }
     }

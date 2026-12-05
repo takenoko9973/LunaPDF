@@ -145,25 +145,25 @@ fn fit_resize_coalesces_to_the_latest_zoom_before_advancing_generation() {
     let debounce_delay = FIT_RENDER_DEBOUNCE_DELAY;
     let before_deadline = Duration::from_nanos(1);
     let mut tab = DocumentTab::new(1, PathBuf::from("missing.pdf"), 0, None);
-    let generation = tab.view.generation;
+    let generation = tab.tile_state.generation;
 
     tab.defer_fit_render(1.1, ZoomMode::FitWidth, now);
     assert_eq!(tab.view.zoom, 1.1);
-    assert_eq!(tab.view.generation, generation);
-    assert!(tab.fit_render_is_debounced());
+    assert_eq!(tab.tile_state.generation, generation);
+    assert!(tab.tile_state.fit_render_deadline.is_some());
     let first_deadline = now + debounce_delay;
     assert!(!tab.commit_deferred_fit_render(first_deadline - before_deadline));
 
     let second_resize_at = now + debounce_delay / 2;
     tab.defer_fit_render(1.2, ZoomMode::FitWidth, second_resize_at);
     assert_eq!(tab.view.zoom, 1.2);
-    assert_eq!(tab.view.generation, generation);
+    assert_eq!(tab.tile_state.generation, generation);
     assert!(!tab.commit_deferred_fit_render(first_deadline));
     let latest_deadline = second_resize_at + debounce_delay;
     assert!(!tab.commit_deferred_fit_render(latest_deadline - before_deadline));
     assert!(tab.commit_deferred_fit_render(latest_deadline));
-    assert_eq!(tab.view.generation, generation.wrapping_add(1));
-    assert!(!tab.fit_render_is_debounced());
+    assert_eq!(tab.tile_state.generation, generation.wrapping_add(1));
+    assert!(tab.tile_state.fit_render_deadline.is_none());
 }
 
 #[test]
@@ -175,7 +175,7 @@ fn fit_resize_rejects_the_canceled_intermediate_tile_before_texture_upload() {
         zoom: 1.0,
         pixels_per_point: 1.0,
         scale: 1.0,
-        generation: tab.view.generation,
+        generation: tab.tile_state.generation,
         expected_revision: 4,
         spec: TileSpec {
             pixel_x: 0,
@@ -186,29 +186,29 @@ fn fit_resize_rejects_the_canceled_intermediate_tile_before_texture_upload() {
         priority: RenderPriority::Visible,
     };
     let key = TileCacheKey::from_request(tab.document_id, &request);
-    tab.pending_tiles.insert(key, request);
-    tab.wanted_tiles.insert(key);
-    tab.visible_tiles.insert(key);
+    tab.tile_state.pending.insert(key, request);
+    tab.tile_state.wanted.insert(key);
+    tab.tile_state.visible.insert(key);
 
     tab.defer_fit_render(1.1, ZoomMode::FitWidth, now);
 
-    assert!(tab.pending_tiles.is_empty());
-    assert!(tab.wanted_tiles.is_empty());
-    assert!(tab.visible_tiles.is_empty());
+    assert!(tab.tile_state.pending.is_empty());
+    assert!(tab.tile_state.wanted.is_empty());
+    assert!(tab.tile_state.visible.is_empty());
     assert!(!tile_result_is_current(
         true,
         key,
         request.generation,
-        tab.view.generation,
+        tab.tile_state.generation,
         Some(request.expected_revision),
-        &tab.wanted_tiles,
+        &tab.tile_state.wanted,
     ));
 }
 
 #[test]
 fn fixed_zoom_resize_does_not_schedule_a_fit_render_invalidation() {
     let tab = DocumentTab::new(1, PathBuf::from("missing.pdf"), 0, None);
-    let generation = tab.view.generation;
+    let generation = tab.tile_state.generation;
     let bounds = crate::domain::document::PageRect {
         x0: 0.0,
         y0: 0.0,
@@ -219,8 +219,8 @@ fn fixed_zoom_resize_does_not_schedule_a_fit_render_invalidation() {
     assert!(
         PrototypeApp::fit_zoom_for_page(bounds, Vec2::new(800.0, 600.0), ZoomMode::Fixed).is_none()
     );
-    assert_eq!(tab.view.generation, generation);
-    assert!(!tab.fit_render_is_debounced());
+    assert_eq!(tab.tile_state.generation, generation);
+    assert!(tab.tile_state.fit_render_deadline.is_none());
 }
 
 #[test]
@@ -230,11 +230,11 @@ fn hidden_fit_render_deadline_does_not_schedule_repaints() {
         DocumentTab::new(1, PathBuf::from("hidden.pdf"), 0, None),
         DocumentTab::new(2, PathBuf::from("visible.pdf"), 0, None),
     ];
-    documents[0].fit_render_deadline = Some(now);
+    documents[0].tile_state.fit_render_deadline = Some(now);
 
     assert_eq!(earliest_visible_fit_render_deadline(&documents, &[1]), None);
 
-    documents[1].fit_render_deadline = Some(now + Duration::from_millis(125));
+    documents[1].tile_state.fit_render_deadline = Some(now + Duration::from_millis(125));
     assert_eq!(
         earliest_visible_fit_render_deadline(&documents, &[1]),
         Some(now + Duration::from_millis(125))
@@ -270,12 +270,12 @@ fn page_navigation_preserves_the_render_generation() {
             modified: std::time::SystemTime::UNIX_EPOCH,
         },
     });
-    let generation = tab.view.generation;
+    let generation = tab.tile_state.generation;
 
     tab.jump_to_page(1);
 
     assert_eq!(tab.view.current_page, 1);
-    assert_eq!(tab.view.generation, generation);
+    assert_eq!(tab.tile_state.generation, generation);
 }
 
 // =================================================================
@@ -309,7 +309,7 @@ fn render_failure_clears_only_matching_pending_tile_in_all_builds() {
         zoom: 1.0,
         pixels_per_point: 1.0,
         scale: 1.0,
-        generation: tab.view.generation,
+        generation: tab.tile_state.generation,
         expected_revision: revision,
         spec,
         priority: RenderPriority::Visible,
@@ -321,17 +321,22 @@ fn render_failure_clears_only_matching_pending_tile_in_all_builds() {
     };
     let failed_key = TileCacheKey::from_request(tab.document_id, &failed_request);
     let other_key = TileCacheKey::from_request(tab.document_id, &other_request);
-    tab.pending_tiles.insert(failed_key, failed_request);
-    tab.pending_tiles.insert(other_key, other_request);
+    tab.tile_state.pending.insert(failed_key, failed_request);
+    tab.tile_state.pending.insert(other_key, other_request);
     assert!(tab.has_active_work());
 
     app.receive_render_failure(0, failed_request);
-    assert!(!app.documents[0].pending_tiles.contains_key(&failed_key));
-    assert!(app.documents[0].pending_tiles.contains_key(&other_key));
+    assert!(
+        !app.documents[0]
+            .tile_state
+            .pending
+            .contains_key(&failed_key)
+    );
+    assert!(app.documents[0].tile_state.pending.contains_key(&other_key));
     assert!(app.documents[0].has_active_work());
 
     app.receive_render_failure(0, other_request);
-    assert!(app.documents[0].pending_tiles.is_empty());
+    assert!(app.documents[0].tile_state.pending.is_empty());
     assert!(!app.documents[0].has_active_work());
 }
 

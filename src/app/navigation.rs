@@ -190,7 +190,6 @@ pub(super) struct ViewState {
     pub(super) autoscroll: Option<AutoscrollState>,
     pub(super) pan_requested_offset: Option<Vec2>,
     pub(super) render_pixels_per_point_bits: Option<u32>,
-    pub(super) generation: u64,
 }
 
 impl ViewState {
@@ -218,7 +217,6 @@ impl ViewState {
             autoscroll: None,
             pan_requested_offset: None,
             render_pixels_per_point_bits: None,
-            generation: 1,
         }
     }
 
@@ -256,7 +254,6 @@ impl ViewState {
             autoscroll: None,
             pan_requested_offset: None,
             render_pixels_per_point_bits: None,
-            generation: 1,
         }
     }
 
@@ -728,7 +725,7 @@ impl PrototypeApp {
         let open_pressed = context.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::O));
         // 未解決のクローズ処理の下でネイティブダイアログを開始してはならない。
         // ユーザーが決定するまで、その処理が文書集合を所有する。
-        if open_pressed && !self.close_flow_active() {
+        if open_pressed && !self.close_flow.is_active() {
             self.pick_pdf_and_open();
         }
         let find_pressed = context.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::F));
@@ -819,7 +816,7 @@ impl PrototypeApp {
             }
         }
 
-        let close_flow_active = self.close_flow_active();
+        let close_flow_active = self.close_flow.is_active();
         let reopen_closed_tab_pressed = context
             .input_mut(|input| input.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::T));
         if reopen_closed_tab_pressed && self.can_restore_closed_tab() {
@@ -959,8 +956,8 @@ impl PrototypeApp {
         [
             self.annotation_editor.is_some(),
             self.annotation_picker.is_some(),
-            self.window_close_pending,
-            self.close_all_pending,
+            self.close_flow.window_close_pending,
+            self.close_flow.close_all_pending,
             self.has_document_modal(),
             self.about_open,
         ]
@@ -1170,7 +1167,7 @@ impl DocumentTab {
     // ズームとフィット描画の遅延
     // =================================================================
     fn set_zoom(&mut self, zoom: f32, mode: ZoomMode) {
-        self.fit_render_deadline = None;
+        self.tile_state.fit_render_deadline = None;
         let scale_changed = self.view.zoom.to_bits() != zoom.to_bits();
         if !scale_changed {
             self.view.zoom_mode = mode;
@@ -1205,28 +1202,19 @@ impl DocumentTab {
         self.view.zoom_mode = mode;
         // generation は確定した最後のtargetだけを区別する。ここで要求対象を空にして
         // 既に走っている中間倍率の結果を texture/LRU へ受け入れない。
-        self.cancel_rendering_requests();
-        self.fit_render_deadline = Some(now + FIT_RENDER_DEBOUNCE_DELAY);
+        self.tile_state.cancel_requests(self.service.as_ref());
+        self.tile_state.fit_render_deadline = Some(now + FIT_RENDER_DEBOUNCE_DELAY);
     }
 
     pub(super) fn commit_deferred_fit_render(&mut self, now: Instant) -> bool {
-        let Some(deadline) = self.fit_render_deadline else {
+        let Some(deadline) = self.tile_state.fit_render_deadline else {
             return false;
         };
         if now < deadline {
             return false;
         }
-        self.fit_render_deadline = None;
         self.invalidate_rendering();
         true
-    }
-
-    pub(super) fn fit_render_is_debounced(&self) -> bool {
-        self.fit_render_deadline.is_some()
-    }
-
-    pub(super) fn fit_render_deadline(&self) -> Option<Instant> {
-        self.fit_render_deadline
     }
 }
 
@@ -1707,7 +1695,6 @@ mod tests {
             autoscroll: None,
             pan_requested_offset: None,
             render_pixels_per_point_bits: None,
-            generation: 1,
         };
         view.autoscroll = Some(AutoscrollState {
             anchor: Pos2::new(10.0, 20.0),

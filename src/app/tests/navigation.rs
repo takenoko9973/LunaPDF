@@ -1341,7 +1341,7 @@ fn arrow_navigation_preserves_focused_inputs_ime_popups_and_modals() {
             1 => events.push(Event::Ime(egui::ImeEvent::Commit("確定".to_owned()))),
             2 => egui::Popup::open_id(&context, Id::new("navigation-menu")),
             3 => app.discard_reload_confirmation = Some(app.documents[0].document_id),
-            4 => app.session_close_failure = Some("保存失敗".to_owned()),
+            4 => app.close_flow.session_close_failure = Some("保存失敗".to_owned()),
             5 => install_annotation_editor_draft(&mut app, "draft"),
             6 => app.documents[0].search_ime_composing = true,
             _ => unreachable!(),

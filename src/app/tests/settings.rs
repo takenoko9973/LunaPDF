@@ -173,7 +173,8 @@ fn settings_save_failure_does_not_skip_writable_session_save() {
 
     assert!(SessionStore::new(session_path).load().unwrap().is_some());
     assert!(
-        app.session_close_failure
+        app.close_flow
+            .session_close_failure
             .as_deref()
             .is_some_and(|message| message.contains("設定を保存できませんでした"))
     );

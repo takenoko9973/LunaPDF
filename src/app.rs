@@ -85,15 +85,9 @@ pub(crate) struct PrototypeApp {
     default_apps_menu_open: bool,
     #[cfg(windows)]
     auto_rotate_print: bool,
-    close_confirmation: Option<CloseConfirmation>,
+    close_flow: CloseFlowState,
     discard_reload_confirmation: Option<u64>,
     closed_tabs: Vec<ClosedTab>,
-    approved_window_documents: HashSet<PathBuf>,
-    allow_window_close: bool,
-    window_close_pending: bool,
-    close_all_pending: bool,
-    session_close_failure: Option<String>,
-    saved_tab_to_close: Option<PathBuf>,
     settings: AppSettings,
     settings_store: SettingsStore,
     session_store: SessionStore,
@@ -140,12 +134,7 @@ struct DocumentTab {
     outline: Option<Vec<OutlineItem>>,
     outline_requested: bool,
     outline_in_flight: bool,
-    tiles: rendering::TileCache,
-    pending_tiles: HashMap<TileCacheKey, TileRequest>,
-    wanted_tiles: HashSet<TileCacheKey>,
-    visible_tiles: HashSet<TileCacheKey>,
-    last_complete_tile_identities: HashMap<usize, TileRenderIdentity>,
-    fit_render_deadline: Option<Instant>,
+    tile_state: DocumentTileState,
     text_snapshots: HashMap<TextSnapshotKey, TextPageSnapshot>,
     pending_text_snapshots: HashSet<TextSnapshotKey>,
     failed_text_snapshots: HashSet<TextSnapshotKey>,
@@ -218,6 +207,16 @@ struct SaveAsRequest {
     expected_destination: Option<DocumentVersion>,
 }
 
+struct DocumentTileState {
+    cache: rendering::TileCache,
+    pending: HashMap<TileCacheKey, TileRequest>,
+    wanted: HashSet<TileCacheKey>,
+    visible: HashSet<TileCacheKey>,
+    last_complete_tile_identities: HashMap<usize, TileRenderIdentity>,
+    generation: u64,
+    fit_render_deadline: Option<Instant>,
+}
+
 struct CachedTile {
     tile: RenderedTile,
     texture: TextureHandle,
@@ -271,6 +270,17 @@ struct TileRenderIdentity {
     pixels_per_point_bits: u32,
     rotation_quarter_turns: u8,
     revision: u64,
+}
+
+#[derive(Default)]
+struct CloseFlowState {
+    close_confirmation: Option<CloseConfirmation>,
+    approved_window_documents: HashSet<PathBuf>,
+    allow_window_close: bool,
+    window_close_pending: bool,
+    close_all_pending: bool,
+    session_close_failure: Option<String>,
+    saved_tab_to_close: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -435,15 +445,9 @@ impl PrototypeApp {
             default_apps_menu_open: false,
             #[cfg(windows)]
             auto_rotate_print: true,
-            close_confirmation: None,
+            close_flow: CloseFlowState::default(),
             discard_reload_confirmation: None,
             closed_tabs: Vec::new(),
-            approved_window_documents: HashSet::new(),
-            allow_window_close: false,
-            window_close_pending: false,
-            close_all_pending: false,
-            session_close_failure: None,
-            saved_tab_to_close: None,
             settings,
             settings_store,
             session_store,
@@ -591,6 +595,6 @@ fn earliest_visible_fit_render_deadline(
     visible_indices
         .iter()
         .filter_map(|index| documents.get(*index))
-        .filter_map(DocumentTab::fit_render_deadline)
+        .filter_map(|document| document.tile_state.fit_render_deadline)
         .min()
 }

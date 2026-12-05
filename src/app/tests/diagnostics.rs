@@ -147,17 +147,17 @@ fn install_pending_tile(
 ) -> TileCacheKey {
     let tab = &mut app.documents[0];
     let key = TileCacheKey::from_request(tab.document_id, &request);
-    tab.wanted_tiles.insert(key);
+    tab.tile_state.wanted.insert(key);
     if visible {
-        tab.visible_tiles.insert(key);
+        tab.tile_state.visible.insert(key);
     }
-    tab.pending_tiles.insert(key, request);
+    tab.tile_state.pending.insert(key, request);
     key
 }
 
 #[cfg(debug_assertions)]
 fn pending_visible_tile_request(app: &mut PrototypeApp) -> TileRequest {
-    let generation = app.documents[0].view.generation;
+    let generation = app.documents[0].tile_state.generation;
     let request = diagnostics_tile_request(
         app,
         0,
@@ -270,19 +270,20 @@ fn diagnostics_records_unavailable_and_continues_after_visible_render_failure() 
     let mut request = pending_visible_tile_request(&mut app);
     request.page_index = app.documents[0].info.as_ref().unwrap().page_bounds.len();
     let old_key = app.documents[0]
-        .visible_tiles
+        .tile_state
+        .visible
         .iter()
         .next()
         .copied()
         .unwrap();
     let tab = &mut app.documents[0];
     let new_key = TileCacheKey::from_request(tab.document_id, &request);
-    tab.wanted_tiles.remove(&old_key);
-    tab.visible_tiles.remove(&old_key);
-    tab.pending_tiles.remove(&old_key);
-    tab.wanted_tiles.insert(new_key);
-    tab.visible_tiles.insert(new_key);
-    tab.pending_tiles.insert(new_key, request);
+    tab.tile_state.wanted.remove(&old_key);
+    tab.tile_state.visible.remove(&old_key);
+    tab.tile_state.pending.remove(&old_key);
+    tab.tile_state.wanted.insert(new_key);
+    tab.tile_state.visible.insert(new_key);
+    tab.tile_state.pending.insert(new_key, request);
     assert!(tab.send(DocumentCommand::RenderTile(request)));
 
     // 不正なページ要求を実際のワーカーへ送り、render 失敗イベントを受け取る。
@@ -337,7 +338,7 @@ fn diagnostics_keeps_visible_render_failure_when_two_results_are_drained_togethe
         .unwrap()
         .diagnostics_snapshot()
         .event;
-    let generation = app.documents[0].view.generation;
+    let generation = app.documents[0].tile_state.generation;
     let bounds = app.documents[0].info.as_ref().unwrap().page_bounds[0];
     let spec = TileSpec {
         pixel_x: 0,
@@ -364,8 +365,13 @@ fn diagnostics_keeps_visible_render_failure_when_two_results_are_drained_togethe
     // 失敗→成功を同じイベント drain で処理しても、失敗状態を成功で上書きしない。
     app.receive_document_events(&context);
 
-    assert!(app.documents[0].tiles.contains_key(&successful_key));
-    assert!(app.documents[0].pending_tiles.is_empty());
+    assert!(
+        app.documents[0]
+            .tile_state
+            .cache
+            .contains_key(&successful_key)
+    );
+    assert!(app.documents[0].tile_state.pending.is_empty());
     assert_eq!(
         app.documents[0].initial_display_render,
         DisplayRenderState::Failed
@@ -413,7 +419,7 @@ fn diagnostics_ignores_stale_prefetch_failure_for_a_current_visible_request() {
         .unwrap()
         .diagnostics_snapshot()
         .event;
-    let generation = app.documents[0].view.generation;
+    let generation = app.documents[0].tile_state.generation;
     let bounds = app.documents[0].info.as_ref().unwrap().page_bounds[0];
     let spec = TileSpec {
         pixel_x: 0,
@@ -438,8 +444,13 @@ fn diagnostics_ignores_stale_prefetch_failure_for_a_current_visible_request() {
     app.receive_document_events(&context);
 
     assert!(app.documents[0].error.is_some());
-    assert!(app.documents[0].pending_tiles.contains_key(&current_key));
-    assert!(!app.documents[0].pending_tiles.contains_key(&stale_key));
+    assert!(
+        app.documents[0]
+            .tile_state
+            .pending
+            .contains_key(&current_key)
+    );
+    assert!(!app.documents[0].tile_state.pending.contains_key(&stale_key));
     assert_eq!(
         app.documents[0].initial_display_render,
         DisplayRenderState::Pending

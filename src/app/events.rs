@@ -121,7 +121,7 @@ impl PrototypeApp {
                             self.annotation_editor = None;
                         }
                         let restart_search = self.active_index() == Some(index)
-                            && !self.close_flow_active()
+                            && !self.close_flow.is_active()
                             && !self.documents[index].search.query.trim().is_empty();
                         let tab = &mut self.documents[index];
                         if external_reload {
@@ -215,9 +215,9 @@ impl PrototypeApp {
                         let key = TileCacheKey::from_tile(self.documents[index].document_id, &tile);
                         let tab = &mut self.documents[index];
                         #[cfg(debug_assertions)]
-                        let completed_request = tab.pending_tiles.remove(&key);
+                        let completed_request = tab.tile_state.pending.remove(&key);
                         #[cfg(not(debug_assertions))]
-                        tab.pending_tiles.remove(&key);
+                        tab.tile_state.pending.remove(&key);
                         #[cfg(debug_assertions)]
                         let was_prefetched = completed_request
                             .is_some_and(|request| request.priority != RenderPriority::Visible);
@@ -226,9 +226,9 @@ impl PrototypeApp {
                             is_visible,
                             key,
                             tile.generation,
-                            tab.view.generation,
+                            tab.tile_state.generation,
                             current_revision,
-                            &tab.wanted_tiles,
+                            &tab.tile_state.wanted,
                         );
                         if !result_is_current {
                             continue;
@@ -247,7 +247,7 @@ impl PrototypeApp {
                             && bounds_match;
                         if !payload_is_valid {
                             #[cfg(debug_assertions)]
-                            if is_visible && tab.visible_tiles.contains(&key) {
+                            if is_visible && tab.tile_state.visible.contains(&key) {
                                 tab.initial_display_render =
                                     diagnostics::DisplayRenderState::Failed;
                             }
@@ -281,7 +281,7 @@ impl PrototypeApp {
                             .spec
                             .rgba_bytes()
                             .expect("validated tile dimensions fit in memory");
-                        tab.tiles.insert(
+                        tab.tile_state.cache.insert(
                             key,
                             CachedTile {
                                 tile,
@@ -292,19 +292,19 @@ impl PrototypeApp {
                         );
                         let outcome = self.gpu_lru.insert(key, (), weight);
                         if !outcome.inserted {
-                            self.documents[index].tiles.remove(&key);
+                            self.documents[index].tile_state.cache.remove(&key);
                         }
                         self.remove_evicted_gpu_tiles(outcome.evicted);
-                        self.documents[index].remember_complete_visible_tiles();
+                        let tab = &mut self.documents[index];
+                        tab.tile_state.remember_complete_visible_tiles();
                         #[cfg(debug_assertions)]
                         if outcome.inserted
-                            && self.documents[index].initial_display_render
+                            && tab.initial_display_render
                                 == diagnostics::DisplayRenderState::Pending
-                            && self.documents[index].visible_tiles.contains(&key)
-                            && self.documents[index].tiles.contains_key(&key)
+                            && tab.tile_state.visible.contains(&key)
+                            && tab.tile_state.cache.contains_key(&key)
                         {
-                            self.documents[index].initial_display_render =
-                                diagnostics::DisplayRenderState::Succeeded;
+                            tab.initial_display_render = diagnostics::DisplayRenderState::Succeeded;
                         }
                     }
                     Ok(DocumentEvent::SelectionReady(selection)) => {
@@ -709,7 +709,7 @@ impl PrototypeApp {
                             self.documents[index].save_in_flight = false;
                             self.documents[index].state = DocumentState::ReadyDirty;
                             let failed_path = self.tabs.tabs()[index].path();
-                            if let Some(confirmation) = &mut self.close_confirmation
+                            if let Some(confirmation) = &mut self.close_flow.close_confirmation
                                 && confirmation.path == failed_path
                             {
                                 confirmation.save_in_flight = false;
@@ -769,7 +769,7 @@ impl PrototypeApp {
                                     .to_owned(),
                             );
                         }
-                        if let Some(confirmation) = &mut self.close_confirmation
+                        if let Some(confirmation) = &mut self.close_flow.close_confirmation
                             && confirmation.path == failed_path
                         {
                             // 停止したワーカーはキュー済みの保存を完了できないため、
@@ -784,7 +784,7 @@ impl PrototypeApp {
 
         // イベントキューの走査中にタブを削除すると配列がずれ、次の文書を飛ばす
         // おそれがある。すべてのキューの後で遅延クローズを実行する。
-        if let Some(path) = self.saved_tab_to_close.take() {
+        if let Some(path) = self.close_flow.saved_tab_to_close.take() {
             self.close_tab_by_path(&path);
         }
         for path in saved_as_paths {
@@ -808,7 +808,7 @@ impl PrototypeApp {
         let document_id = self.documents[index].document_id;
         let key = TileCacheKey::from_request(document_id, &request);
         let tab = &mut self.documents[index];
-        let Some(pending) = tab.pending_tiles.get(&key) else {
+        let Some(pending) = tab.tile_state.pending.get(&key) else {
             return;
         };
         // キャッシュキーが同じでも、古い世代や優先度変更前の失敗は現在の要求に適用しない。
@@ -824,11 +824,11 @@ impl PrototypeApp {
         if TileCacheKey::from_request(document_id, pending) != key || !same_attempt {
             return;
         }
-        tab.pending_tiles.remove(&key);
+        tab.tile_state.pending.remove(&key);
         #[cfg(debug_assertions)]
         if is_visible
             && request.priority == RenderPriority::Visible
-            && tab.visible_tiles.contains(&key)
+            && tab.tile_state.visible.contains(&key)
         {
             // いずれかの可視要求が失敗した状態は、同じ表示試行の成功結果で上書きしない。
             tab.initial_display_render = diagnostics::DisplayRenderState::Failed;

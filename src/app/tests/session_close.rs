@@ -512,12 +512,12 @@ fn reopening_a_tab_is_blocked_during_a_pending_close_flow() {
     );
     finish_async_document_open(&mut app);
     app.close_tab(0);
-    app.close_all_pending = true;
+    app.close_flow.close_all_pending = true;
 
     app.restore_closed_tab();
 
     assert!(app.documents.is_empty());
-    app.close_all_pending = false;
+    app.close_flow.close_all_pending = false;
     app.restore_closed_tab();
     assert_eq!(app.documents.len(), 1);
     assert_eq!(
@@ -671,8 +671,8 @@ fn external_open_request_cancels_window_close_confirmation() {
     );
     let (sender, receiver) = crossbeam_channel::unbounded();
     app.external_open_events = receiver;
-    app.window_close_pending = true;
-    app.close_confirmation = Some(CloseConfirmation {
+    app.close_flow.window_close_pending = true;
+    app.close_flow.close_confirmation = Some(CloseConfirmation {
         scope: CloseScope::Window,
         path: first,
         save_in_flight: true,
@@ -682,8 +682,8 @@ fn external_open_request_cancels_window_close_confirmation() {
     let request_received = app.receive_external_open_events(&egui::Context::default());
 
     assert!(request_received);
-    assert!(!app.window_close_pending);
-    assert!(app.close_confirmation.is_none());
+    assert!(!app.close_flow.window_close_pending);
+    assert!(app.close_flow.close_confirmation.is_none());
     assert_eq!(app.documents.len(), 2);
 }
 
@@ -696,7 +696,7 @@ fn external_open_request_cancels_a_sent_window_close_in_the_same_frame() {
     );
     let (sender, receiver) = crossbeam_channel::unbounded();
     app.external_open_events = receiver;
-    app.allow_window_close = true;
+    app.close_flow.allow_window_close = true;
     sender.send(Ok(Vec::new())).unwrap();
     let context = egui::Context::default();
     let mut input = egui::RawInput::default();
@@ -712,7 +712,7 @@ fn external_open_request_cancels_a_sent_window_close_in_the_same_frame() {
         app.handle_window_close(ui.ctx(), request_received);
     });
 
-    assert!(!app.allow_window_close);
+    assert!(!app.close_flow.allow_window_close);
     let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
     assert!(
         commands
@@ -732,8 +732,8 @@ fn external_open_request_preserves_a_single_tab_close_confirmation() {
     );
     let (sender, receiver) = crossbeam_channel::unbounded();
     app.external_open_events = receiver;
-    app.window_close_pending = true;
-    app.close_confirmation = Some(CloseConfirmation {
+    app.close_flow.window_close_pending = true;
+    app.close_flow.close_confirmation = Some(CloseConfirmation {
         scope: CloseScope::Tab,
         path: path.clone(),
         save_in_flight: false,
@@ -742,9 +742,9 @@ fn external_open_request_preserves_a_single_tab_close_confirmation() {
     sender.send(Ok(Vec::new())).unwrap();
     app.receive_external_open_events(&egui::Context::default());
 
-    assert!(!app.window_close_pending);
+    assert!(!app.close_flow.window_close_pending);
     assert!(matches!(
-        app.close_confirmation.as_ref(),
+        app.close_flow.close_confirmation.as_ref(),
         Some(confirmation)
             if confirmation.scope == CloseScope::Tab && confirmation.path == path
     ));
@@ -819,13 +819,13 @@ fn window_close_waits_for_pending_session_restore_before_saving() {
     let mut app = PrototypeApp::from_startup(Vec::new(), SessionStore::new(session_path.clone()));
     assert!(app.session_restore_progress.is_some());
     app.restore_enabled = false;
-    app.window_close_pending = true;
+    app.close_flow.window_close_pending = true;
     app.prompt_next_window_document(&egui::Context::default());
 
     let saved = SessionStore::new(session_path).load().unwrap().unwrap();
     assert!(saved.restore_enabled);
-    assert!(app.window_close_pending);
-    assert!(!app.allow_window_close);
+    assert!(app.close_flow.window_close_pending);
+    assert!(!app.close_flow.allow_window_close);
     finish_async_session_restore(&mut app);
 }
 
