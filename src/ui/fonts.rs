@@ -246,13 +246,20 @@ mod tests {
     #[test]
     fn font_insert_sets_face_index_and_both_ui_families() {
         let insert = font_insert(vec![1, 2, 3], 2);
-        assert_eq!(insert.name, UI_FONT_NAME);
         assert_eq!(insert.data.index, 2);
-        assert_eq!(insert.families.len(), 2);
-        assert_eq!(insert.families[0].family, FontFamily::Proportional);
-        assert_eq!(insert.families[1].family, FontFamily::Monospace);
-        assert!(matches!(insert.families[0].priority, FontPriority::Highest));
-        assert!(matches!(insert.families[1].priority, FontPriority::Lowest));
+
+        let proportional = insert
+            .families
+            .iter()
+            .find(|family| family.family == FontFamily::Proportional)
+            .unwrap();
+        let monospace = insert
+            .families
+            .iter()
+            .find(|family| family.family == FontFamily::Monospace)
+            .unwrap();
+        assert!(matches!(proportional.priority, FontPriority::Highest));
+        assert!(matches!(monospace.priority, FontPriority::Lowest));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

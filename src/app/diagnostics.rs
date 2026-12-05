@@ -730,4 +730,281 @@ mod tests {
             expected
         );
     }
+
+    #[test]
+    fn diagnostics_rows_map_every_metric_to_its_header() {
+        let document = DocumentDiagnosticsSnapshot {
+            document_id: 2001,
+            state: "sentinel_state",
+            active: true,
+            visible: false,
+            containers: ContainerCounts {
+                tiles: 2011,
+                pending_tiles: 2012,
+                wanted_tiles: 2013,
+                visible_tiles: 2014,
+                thumbnails: 2015,
+                pending_thumbnails: 2016,
+                text_snapshots: 2017,
+                pending_text_snapshots: 2018,
+                annotation_pages: 2019,
+                pending_annotation_pages: 2020,
+                highlight_index_pages: 2021,
+                highlight_index_items: 2022,
+                search_pages: 2023,
+                search_matches: 2024,
+            },
+            worker: WorkerQueueSnapshot {
+                foreground: 2025,
+                current_viewport: 2026,
+                next_viewport: 2027,
+                previous_viewport: 2028,
+                background: 2029,
+                event: 2030,
+                scheduled_tiles: 2031,
+                scheduled_text_snapshots: 2032,
+            },
+        };
+        let snapshot = DiagnosticsSnapshot {
+            physical_mem_bytes: Some(1001),
+            gpu_tile_lru: LruSnapshot {
+                count: 1002,
+                current_weight_bytes: 1003,
+                budget_bytes: 1004,
+            },
+            thumbnail_lru: LruSnapshot {
+                count: 1005,
+                current_weight_bytes: 1006,
+                budget_bytes: 1007,
+            },
+            tab_count: 1008,
+            visible_tab_count: 1009,
+            active_document_id: Some(1010),
+            containers: ContainerCounts {
+                tiles: 1011,
+                pending_tiles: 1012,
+                wanted_tiles: 1013,
+                visible_tiles: 1014,
+                thumbnails: 1015,
+                pending_thumbnails: 1016,
+                text_snapshots: 1017,
+                pending_text_snapshots: 1018,
+                annotation_pages: 1019,
+                pending_annotation_pages: 1020,
+                highlight_index_pages: 1021,
+                highlight_index_items: 1022,
+                search_pages: 1023,
+                search_matches: 1024,
+            },
+            worker: WorkerQueueSnapshot {
+                foreground: 1025,
+                current_viewport: 1026,
+                next_viewport: 1027,
+                previous_viewport: 1028,
+                background: 1029,
+                event: 1030,
+                scheduled_tiles: 1031,
+                scheduled_text_snapshots: 1032,
+            },
+            documents: vec![document.clone()],
+        };
+
+        let header = header_line();
+        let headers = header.split('\t').collect::<Vec<_>>();
+        let sample = render_sample_line("sample_phase", "sample_event", 12.345, &snapshot);
+        let detail =
+            render_detail_line("detail_phase", "detail_event", 67.89, &snapshot, &document);
+        let assert_values = |line: &str, expected: &[(&str, &str)]| {
+            let values = line.split('\t').collect::<Vec<_>>();
+            assert_eq!(values.len(), headers.len());
+            for (name, expected) in expected {
+                let index = headers
+                    .iter()
+                    .position(|header| header == name)
+                    .unwrap_or_else(|| panic!("missing header {name}"));
+                assert_eq!(values[index], *expected, "wrong value for {name}");
+            }
+        };
+
+        assert_values(
+            &sample,
+            &[
+                ("row_kind", "sample"),
+                ("phase", "sample_phase"),
+                ("event", "sample_event"),
+                ("elapsed_s", "12.345"),
+                ("physical_mem_bytes", "1001"),
+                ("gpu_tile_lru_count", "1002"),
+                ("gpu_tile_lru_current_weight_bytes", "1003"),
+                ("gpu_tile_lru_budget_bytes", "1004"),
+                ("thumbnail_lru_count", "1005"),
+                ("thumbnail_lru_current_weight_bytes", "1006"),
+                ("thumbnail_lru_budget_bytes", "1007"),
+                ("tab_count", "1008"),
+                ("visible_tab_count", "1009"),
+                ("active_document_id", "1010"),
+                ("tiles", "1011"),
+                ("pending_tiles", "1012"),
+                ("wanted_tiles", "1013"),
+                ("visible_tiles", "1014"),
+                ("thumbnails", "1015"),
+                ("pending_thumbnails", "1016"),
+                ("text_snapshots", "1017"),
+                ("pending_text_snapshots", "1018"),
+                ("annotation_pages", "1019"),
+                ("pending_annotation_pages", "1020"),
+                ("highlight_index_pages", "1021"),
+                ("highlight_index_items", "1022"),
+                ("search_pages", "1023"),
+                ("search_matches", "1024"),
+                ("foreground_queue", "1025"),
+                ("current_viewport_queue", "1026"),
+                ("next_viewport_queue", "1027"),
+                ("previous_viewport_queue", "1028"),
+                ("background_queue", "1029"),
+                ("event_queue", "1030"),
+                ("scheduled_tiles", "1031"),
+                ("scheduled_text_snapshots", "1032"),
+            ],
+        );
+        assert_values(
+            &detail,
+            &[
+                ("row_kind", "detail"),
+                ("phase", "detail_phase"),
+                ("event", "detail_event"),
+                ("elapsed_s", "67.890"),
+                ("document_id", "2001"),
+                ("document_state", "sentinel_state"),
+                ("document_active", "true"),
+                ("document_visible", "false"),
+                ("document_tiles", "2011"),
+                ("document_pending_tiles", "2012"),
+                ("document_wanted_tiles", "2013"),
+                ("document_visible_tiles", "2014"),
+                ("document_thumbnails", "2015"),
+                ("document_pending_thumbnails", "2016"),
+                ("document_text_snapshots", "2017"),
+                ("document_pending_text_snapshots", "2018"),
+                ("document_annotation_pages", "2019"),
+                ("document_pending_annotation_pages", "2020"),
+                ("document_highlight_index_pages", "2021"),
+                ("document_highlight_index_items", "2022"),
+                ("document_search_pages", "2023"),
+                ("document_search_matches", "2024"),
+                ("document_foreground_queue", "2025"),
+                ("document_current_viewport_queue", "2026"),
+                ("document_next_viewport_queue", "2027"),
+                ("document_previous_viewport_queue", "2028"),
+                ("document_background_queue", "2029"),
+                ("document_event_queue", "2030"),
+                ("document_scheduled_tiles", "2031"),
+                ("document_scheduled_text_snapshots", "2032"),
+            ],
+        );
+    }
+
+    #[test]
+    fn diagnostics_phase_transition_and_cadence_are_deterministic() {
+        let started = Instant::now();
+        let mut state = SamplingState::new(started);
+        assert_eq!(state.phase(), DiagnosticsPhase::Startup);
+        assert!(state.begin_restore(started));
+        assert_eq!(state.phase(), DiagnosticsPhase::Restore);
+        assert!(state.restore_complete(started));
+        assert_eq!(state.phase(), DiagnosticsPhase::DisplayPending);
+        assert!(state.tick(started, None).is_none());
+        assert!(state.display_stable(started));
+        assert_eq!(state.phase(), DiagnosticsPhase::Warmup);
+
+        let snapshot = DiagnosticsSnapshot::default();
+        let first = state.tick(started, snapshot.physical_mem_bytes).unwrap();
+        assert_eq!(first.phase, DiagnosticsPhase::Warmup);
+        assert!(
+            state
+                .tick(started + SAMPLE_INTERVAL - Duration::from_millis(1), None)
+                .is_none()
+        );
+        let second = state.tick(started + SAMPLE_INTERVAL, None).unwrap();
+        assert_eq!(second.phase, DiagnosticsPhase::Warmup);
+        assert!(!second.sampling_started);
+        assert!(
+            state
+                .tick(
+                    started + SAMPLE_INTERVAL * 2 - Duration::from_millis(1),
+                    None
+                )
+                .is_none()
+        );
+
+        let normal = state.tick(started + WARMUP_DURATION, None).unwrap();
+        assert_eq!(normal.phase, DiagnosticsPhase::Sampling);
+        assert!(normal.sampling_started);
+    }
+
+    #[test]
+    fn diagnostics_display_stability_requires_a_visible_tile_signal() {
+        let requested = DisplayReadiness {
+            has_visible_request: true,
+            ..DisplayReadiness::default()
+        };
+        assert!(!display_is_stable(&[requested]));
+
+        let pending = DisplayReadiness {
+            has_visible_request: true,
+            has_pending_visible_request: true,
+            ..DisplayReadiness::default()
+        };
+        assert!(!display_is_stable(&[pending]));
+
+        let rendered = DisplayReadiness {
+            render: DisplayRenderState::Succeeded,
+            has_visible_request: true,
+            has_visible_result: true,
+            ..DisplayReadiness::default()
+        };
+        assert!(display_is_stable(&[rendered]));
+
+        let failed = DisplayReadiness {
+            unavailable: true,
+            ..DisplayReadiness::default()
+        };
+        assert!(!display_is_stable(&[failed]));
+        assert!(display_is_unavailable(&[failed], false));
+        assert!(!display_is_stable(&[]));
+        assert!(display_is_unavailable(&[], true));
+        assert!(!display_is_unavailable(&[], false));
+    }
+
+    #[test]
+    fn diagnostics_rss_high_water_detail_is_single_shot_until_next_threshold() {
+        let started = Instant::now();
+        let mut state = SamplingState::new(started);
+        state.display_stable(started);
+        assert!(!state.tick(started, Some(0)).unwrap().detail_due);
+
+        let threshold = RSS_DETAIL_THRESHOLD_BYTES;
+        let first_threshold = started + SAMPLE_INTERVAL;
+        assert!(
+            state
+                .tick(first_threshold, Some(threshold))
+                .unwrap()
+                .detail_due
+        );
+        assert!(
+            !state
+                .tick(first_threshold + SAMPLE_INTERVAL, Some(threshold - 1))
+                .unwrap()
+                .detail_due
+        );
+        assert!(
+            state
+                .tick(
+                    first_threshold + SAMPLE_INTERVAL * 2,
+                    Some(threshold + RSS_DETAIL_THRESHOLD_BYTES),
+                )
+                .unwrap()
+                .detail_due
+        );
+    }
 }

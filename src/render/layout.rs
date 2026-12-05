@@ -1,6 +1,7 @@
 use std::ops::Range;
+use std::rc::Rc;
 
-use crate::domain::document::PageRect;
+use crate::domain::document::{PageAnchor, PageRect};
 
 // 16論理ピクセルにすると100%表示でページ境界が見やすくなり、
 // 文書のジオメトリをGUIテーマのウィジェット間隔に結び付けずに済む。
@@ -13,13 +14,6 @@ pub(crate) struct PagePlacement {
     pub(crate) y: f32,
     pub(crate) width: f32,
     pub(crate) height: f32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct PageAnchor {
-    pub(crate) page_index: usize,
-    pub(crate) page_x_fraction: f32,
-    pub(crate) page_y_fraction: f32,
 }
 
 impl PagePlacement {
@@ -125,6 +119,44 @@ impl ContinuousLayout {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ContinuousLayoutCache {
+    revision: Option<u64>,
+    page_count: usize,
+    widest_page: f32,
+    layout: Option<(f32, f32, Rc<ContinuousLayout>)>,
+}
+
+impl ContinuousLayoutCache {
+    pub(crate) fn get(
+        &mut self,
+        page_bounds: &[PageRect],
+        revision: u64,
+        zoom: f32,
+        viewport_width: f32,
+    ) -> (f32, Rc<ContinuousLayout>) {
+        if self.revision != Some(revision) || self.page_count != page_bounds.len() {
+            self.revision = Some(revision);
+            self.page_count = page_bounds.len();
+            self.widest_page = page_bounds
+                .iter()
+                .map(|bounds| bounds.width())
+                .fold(0.0_f32, f32::max);
+            self.layout = None;
+        }
+        let content_width = viewport_width.max(self.widest_page * zoom + PAGE_GAP * 2.0);
+        if let Some((cached_zoom, cached_width, layout)) = &self.layout
+            && *cached_zoom == zoom
+            && *cached_width == content_width
+        {
+            return (content_width, Rc::clone(layout));
+        }
+        let layout = Rc::new(ContinuousLayout::new(page_bounds, zoom, content_width));
+        self.layout = Some((zoom, content_width, Rc::clone(&layout)));
+        (content_width, layout)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,6 +168,25 @@ mod tests {
             x1: width,
             y1: height,
         }
+    }
+
+    #[test]
+    fn cache_reuses_equal_effective_width_and_rebuilds_for_each_layout_input() {
+        let mut cache = ContinuousLayoutCache::default();
+        let bounds = [page(100.0, 200.0)];
+        let (_, initial) = cache.get(&bounds, 1, 1.0, 80.0);
+        let (_, unchanged) = cache.get(&bounds, 1, 1.0, 120.0);
+        assert!(Rc::ptr_eq(&initial, &unchanged));
+
+        let (_, wider) = cache.get(&bounds, 1, 1.0, 160.0);
+        assert_eq!(wider.placement(0).unwrap().x, 30.0);
+
+        let (_, zoomed) = cache.get(&bounds, 1, 2.0, 160.0);
+        assert_eq!(zoomed.placement(0).unwrap().height, 400.0);
+
+        let (width, revised) = cache.get(&[page(120.0, 300.0)], 2, 2.0, 160.0);
+        assert_eq!(width, 272.0);
+        assert_eq!(revised.placement(0).unwrap().height, 600.0);
     }
 
     #[test]

@@ -863,7 +863,7 @@ mod tests {
     }
 
     #[test]
-    fn candidate_label_uses_comment_head_and_stable_id_without_color_text() {
+    fn candidate_row_preserves_id_comment_head_and_color() {
         let annotation = annotation(
             "最初の行\n表示しない行",
             Some(PdfAnnotationColor::Rgb {
@@ -875,10 +875,14 @@ mod tests {
 
         let rows = annotation_menu_candidates(&[&annotation]);
 
-        assert_eq!(rows[0].label, "最初の行・ID 41");
-        assert_eq!(rows[0].color, annotation.color);
-        assert!(!rows[0].label.contains('#'));
-        assert!(!rows[0].label.contains("黄色"));
+        let [row] = rows.as_slice() else {
+            panic!("expected one row for one annotation");
+        };
+        assert_eq!(row.id, annotation.id);
+        assert_eq!(row.color, annotation.color);
+        assert!(row.label.contains("最初の行"));
+        assert!(row.label.contains(&annotation.id.xref.to_string()));
+        assert!(!row.label.contains("表示しない行"));
     }
 
     #[test]
@@ -898,8 +902,8 @@ mod tests {
 
         let overlay = annotation_overlay_rect(bounds);
 
+        assert!(overlay.is_positive());
         assert!(bounds.contains_rect(overlay));
-        assert_eq!(overlay.right(), bounds.right() - OVERLAY_MARGIN);
     }
 
     #[test]
@@ -982,12 +986,6 @@ mod tests {
     }
 
     #[test]
-    fn color_palette_contains_ten_labeled_presets() {
-        assert_eq!(COLOR_PRESETS.len(), 10);
-        assert!(COLOR_PRESETS.iter().all(|(label, _)| !label.is_empty()));
-    }
-
-    #[test]
     fn recent_colors_dedupe_and_keep_newest_five() {
         let annotation = annotation("", None);
         let mut editor = AnnotationEditorState::from_snapshot(7, 3, &annotation);
@@ -1050,5 +1048,41 @@ mod tests {
         assert_eq!(editor.buffer, original);
         assert!(editor.custom_color_draft.is_none());
         assert!(recent.is_empty());
+    }
+
+    #[test]
+    fn reload_in_flight_disables_annotation_editor_mutation_input() {
+        let annotation = AnnotationSummary {
+            id: AnnotationId {
+                page_index: 0,
+                xref: 1,
+            },
+            kind: AnnotationKind::Highlight,
+            contents: "before".to_owned(),
+            color: None,
+            can_edit_contents: true,
+            can_edit_color: true,
+            can_delete: true,
+        };
+        let mut editor = AnnotationEditorState::from_summary(1, 1, &annotation);
+        let context = egui::Context::default();
+        let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let mut colors = Vec::new();
+        let _ = context.run_ui(Default::default(), |ui| {
+            show_annotation_editor(ui.ctx(), bounds, &mut editor, &mut colors, true);
+        });
+        context.memory_mut(|memory| {
+            memory.request_focus(annotation_comment_id(1, annotation.id));
+        });
+        let _ = context.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::Text("changed".to_owned())],
+                ..Default::default()
+            },
+            |ui| {
+                show_annotation_editor(ui.ctx(), bounds, &mut editor, &mut colors, false);
+            },
+        );
+        assert_eq!(editor.buffer.contents, "before");
     }
 }

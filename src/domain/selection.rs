@@ -149,13 +149,13 @@ pub(crate) fn selection_contains_point(
 /// MuPDF 0.8は標準の選択Quadを提供するが、範囲コピー文字列は提供しない。
 /// 順序付けた字形選択を分離しておくことで、将来Typstだけの表示補正を行ってもコピー順序が
 /// 暗黙に変わらないようにする。
-pub(crate) fn selected_text(glyphs: &[GlyphSnapshot], start: PagePoint, end: PagePoint) -> String {
-    let Some(selected_glyphs) = selected_glyphs(glyphs, start, end) else {
+pub(crate) fn selection_text(selected_glyphs: &[GlyphSnapshot]) -> String {
+    let Some(first) = selected_glyphs.first() else {
         return String::new();
     };
 
     let mut text = String::new();
-    let mut previous_line = selected_glyphs[0].line_index;
+    let mut previous_line = first.line_index;
     for glyph in selected_glyphs {
         if glyph.line_index != previous_line {
             text.push('\n');
@@ -166,39 +166,17 @@ pub(crate) fn selected_text(glyphs: &[GlyphSnapshot], start: PagePoint, end: Pag
     text
 }
 
-/// コピー文字列と同じ包含字形範囲に対する、結合済み表示・注釈Quadを返す。
-pub(crate) fn selected_quads(
-    glyphs: &[GlyphSnapshot],
-    start: PagePoint,
-    end: PagePoint,
-) -> Vec<PageQuad> {
-    let Some(selected_glyphs) = selected_glyphs(glyphs, start, end) else {
-        return Vec::new();
-    };
-    merge_line_bands(selected_glyphs)
-}
-
-/// 選択した字形範囲の描画だけに使うジオメトリを返す。
-pub(crate) fn selected_display_quads(
-    glyphs: &[GlyphSnapshot],
-    start: PagePoint,
-    end: PagePoint,
-) -> Vec<PageQuad> {
-    selected_quads(glyphs, start, end)
-}
-
-fn merge_line_bands(glyphs: &[GlyphSnapshot]) -> Vec<PageQuad> {
+/// 連続したグリフの帯を、表示と保存で同じ順序・形状で生成する。
+pub(crate) fn for_each_selection_quad(glyphs: &[GlyphSnapshot], mut emit: impl FnMut(PageQuad)) {
     if glyphs.is_empty() {
-        return Vec::new();
+        return;
     }
-
-    let mut bands = Vec::new();
     let mut run_start = 0;
     let mut run_direction = None;
     let mut index = 1;
     while index <= glyphs.len() {
         if index == glyphs.len() {
-            bands.push(merge_line_band(&glyphs[run_start..index]));
+            emit(merge_line_band(&glyphs[run_start..index]));
             break;
         }
         let direction = Some(glyph_direction(&glyphs[index - 1], &glyphs[index]));
@@ -218,14 +196,14 @@ fn merge_line_bands(glyphs: &[GlyphSnapshot]) -> Vec<PageQuad> {
                     continue;
                 }
                 if run_start < space_start {
-                    bands.push(merge_line_band(&glyphs[run_start..space_start]));
+                    emit(merge_line_band(&glyphs[run_start..space_start]));
                 }
                 run_start = space_end;
                 run_direction = None;
                 index = space_end;
                 continue;
             }
-            bands.push(merge_line_band(&glyphs[run_start..index]));
+            emit(merge_line_band(&glyphs[run_start..index]));
             run_start = index;
             run_direction = None;
         } else if let Some(direction) = direction {
@@ -233,7 +211,6 @@ fn merge_line_bands(glyphs: &[GlyphSnapshot]) -> Vec<PageQuad> {
         }
         index += 1;
     }
-    bands
 }
 
 /// 空白でないアンカー間の距離が、隣接するどちらの字形でも説明できない場合に
@@ -466,6 +443,20 @@ fn squared_distance_to_quad_bounds(quad: PageQuad, point: PagePoint) -> f32 {
 mod tests {
     use super::*;
 
+    fn selected_text(glyphs: &[GlyphSnapshot], start: PagePoint, end: PagePoint) -> String {
+        selection_text(selected_glyphs(glyphs, start, end).unwrap_or_default())
+    }
+
+    fn selected_quads(glyphs: &[GlyphSnapshot], start: PagePoint, end: PagePoint) -> Vec<PageQuad> {
+        merge_line_bands(selected_glyphs(glyphs, start, end).unwrap_or_default())
+    }
+
+    fn merge_line_bands(glyphs: &[GlyphSnapshot]) -> Vec<PageQuad> {
+        let mut quads = Vec::new();
+        for_each_selection_quad(glyphs, |quad| quads.push(quad));
+        quads
+    }
+
     fn glyph(character: char, x: f32, line_index: usize) -> GlyphSnapshot {
         GlyphSnapshot {
             character,
@@ -571,16 +562,11 @@ mod tests {
     fn display_quads_merge_adjacent_glyphs_on_the_same_line() {
         let glyphs = vec![glyph('A', 0.0, 0), glyph('B', 10.0, 0), glyph('C', 20.0, 0)];
 
-        let bands =
-            selected_display_quads(&glyphs, PagePoint::new(1.0, 5.0), PagePoint::new(27.0, 5.0));
+        let bands = selected_quads(&glyphs, PagePoint::new(1.0, 5.0), PagePoint::new(27.0, 5.0));
 
         assert_eq!(bands.len(), 1);
         assert_eq!(bands[0].upper_left, glyphs[0].quad.upper_left);
         assert_eq!(bands[0].lower_right, glyphs[2].quad.lower_right);
-        assert_eq!(
-            selected_quads(&glyphs, PagePoint::new(1.0, 5.0), PagePoint::new(27.0, 5.0),).len(),
-            1
-        );
     }
 
     #[test]
@@ -604,7 +590,7 @@ mod tests {
             glyph('D', 10.0, 1),
         ];
 
-        let bands = selected_display_quads(
+        let bands = selected_quads(
             &glyphs,
             PagePoint::new(1.0, 5.0),
             PagePoint::new(17.0, 25.0),
@@ -835,17 +821,5 @@ mod tests {
         ];
 
         assert_eq!(merge_line_bands(&glyphs).len(), 1);
-    }
-
-    #[test]
-    fn saved_and_preview_selection_geometry_are_identical() {
-        let glyphs = vec![glyph('A', 0.0, 0), glyph('B', 10.0, 0)];
-        let start = PagePoint::new(1.0, 5.0);
-        let end = PagePoint::new(17.0, 5.0);
-
-        assert_eq!(
-            selected_quads(&glyphs, start, end),
-            selected_display_quads(&glyphs, start, end)
-        );
     }
 }

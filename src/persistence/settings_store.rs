@@ -72,3 +72,54 @@ impl SettingsStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_settings_store_defaults_round_trips_and_stays_separate_from_session() {
+        use crate::domain::settings::DEFAULT_WHEEL_SCROLL_SPEED_PERCENT;
+
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        let store = SettingsStore::new(settings_path.clone());
+
+        assert_eq!(store.load().unwrap(), AppSettings::default());
+        assert_eq!(
+            AppSettings::default().wheel_scroll_speed,
+            DEFAULT_WHEEL_SCROLL_SPEED_PERCENT
+        );
+
+        let settings = AppSettings {
+            wheel_scroll_speed: 175,
+            ..AppSettings::default()
+        };
+        store.save(&settings).unwrap();
+        assert_eq!(store.load().unwrap(), settings);
+
+        let session_path = directory.path().join("session.json");
+        SessionStore::new(session_path.clone())
+            .save(&crate::domain::session::SessionState::default())
+            .unwrap();
+        let session_json = std::fs::read_to_string(session_path).unwrap();
+        assert!(!session_json.contains("wheel_scroll_speed"));
+        assert!(settings_path.is_file());
+    }
+
+    #[test]
+    fn invalid_wheel_settings_are_rejected_without_affecting_the_default() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+
+        std::fs::write(&path, "not json").unwrap();
+        assert!(store.load().is_err());
+
+        std::fs::write(&path, r#"{"wheel_scroll_speed": 24}"#).unwrap();
+        assert!(store.load().is_err());
+        std::fs::write(&path, r#"{"wheel_scroll_speed": 301}"#).unwrap();
+        assert!(store.load().is_err());
+        assert_eq!(AppSettings::default().wheel_scroll_speed, 100);
+    }
+}

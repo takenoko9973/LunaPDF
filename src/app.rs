@@ -6,29 +6,36 @@ mod rendering;
 mod search;
 #[cfg(test)]
 mod tests;
-mod workspace;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use eframe::egui::{
-    self, Color32, Event, Id, Key, LayerId, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect,
-    Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, TouchPhase, UiBuilder, Vec2,
-    ViewportCommand, pos2,
+    self, Color32, Event, Id, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Sense,
+    Stroke, TextureHandle, TextureOptions, TouchPhase, UiBuilder, Vec2, ViewportCommand,
 };
 
 use crate::domain::annotation::{
     AnnotationDeleteRequest, AnnotationId, AnnotationPageRequest, AnnotationPageSnapshot,
-    AnnotationSummary, HighlightIndexBatch, HighlightIndexRequest,
+    AnnotationSummary, HighlightIndexBatch,
 };
 use crate::domain::document::{
-    DocumentInfo, DocumentVersion, EditAction, HighlightRequest, OutlineItem, RenderPriority,
-    RenderedThumbnail, RenderedTile, SearchMatch, SearchPageResult, ThumbnailRequest, TileRequest,
-    TileSpec,
+    DocumentInfo, DocumentVersion, EditAction, HighlightRequest, OutlineItem, PageAnchor,
+    RenderPriority, RenderedThumbnail, RenderedTile, SearchPageResult, ThumbnailRequest,
+    TileRequest, TileSpec,
 };
+use crate::domain::highlight_index::{
+    HighlightIndexState, apply_highlight_index_batch, next_highlight_index_request,
+};
+use crate::domain::lifecycle::{
+    DocumentState, ExternalPollAction, ExternalPollInput, external_poll_action,
+    external_replacement_action, same_file_identity, stable_external_version,
+    state_after_document_info,
+};
+use crate::domain::search::SearchState;
 use crate::domain::selection::{
     PageLinkTarget, PagePoint, SelectionSnapshot, TextPageSnapshot, TextSnapshotRequest,
 };
@@ -48,12 +55,13 @@ use crate::domain::tabs::{
 use crate::pdf::{DocumentCommand, DocumentEvent, DocumentService, read_document_version};
 use crate::persistence::session_store::SessionStore;
 use crate::persistence::settings_store::SettingsStore;
+use crate::platform::canonical_document_path;
 #[cfg(windows)]
 use crate::platform::windows::default_apps::{
     DefaultAppState, default_app_menu_item, open_default_apps_settings, query_default_app_state,
 };
 use crate::render::cache::WeightedLruCache;
-use crate::render::layout::{ContinuousLayout, PAGE_GAP, PageAnchor};
+use crate::render::layout::{ContinuousLayoutCache, PAGE_GAP};
 use crate::render::tiles::TileGrid;
 use crate::ui::annotation_editor::{
     AnnotationEditorAction, AnnotationEditorState, AnnotationMenuCandidate, AnnotationUiAction,
@@ -62,35 +70,34 @@ use crate::ui::annotation_editor::{
 };
 use crate::ui::cursor::set_pdf_cursor;
 use crate::ui::fonts::install_ui_font;
-use crate::ui::icons::{TOOLBAR_CONTROL_HEIGHT, ToolbarIcon, icon_button};
+use crate::ui::icons::{TOOLBAR_CONTROL_HEIGHT, ToolbarIcon, close_icon_segments, icon_button};
 use crate::ui::sidebar::{HighlightSidebarAction, SidebarTab, show_highlights, show_outline};
+use crate::ui::tabs::{
+    SplitMenuAction, TabBarOutput, TabDragSource, TabPresentation, paint_tab_drag_preview,
+    paint_tab_insertion_feedback, show_tab_bar, tab_reveal_after_close,
+    tab_reveal_for_selection_change,
+};
 use crate::ui::viewport::{
     PageInteraction, PageInteractionInput, PageViewport, pdf_cursor_icon, screen_rect_for_tile,
+};
+use crate::ui::workspace::{
+    SplitRects, foreground_layer_blocks_pane_input, split_drop_highlight, split_drop_placement,
+    split_rects, tab_insertion_index,
 };
 
 use navigation::{
     ArrowNavigationState, AutoscrollOffsets, DisplayMode, NavigationArrow, ViewState, ZoomMode,
-    adjacent_page_index, clamp_scroll_offset, normalized_page_point, paint_autoscroll_marker,
-    pointer_over_any_rect, scroll_area_state_id, single_page_centered_offset, single_page_geometry,
-    single_page_wheel_steps, update_autoscroll,
+    adjacent_page_index, clamp_scroll_offset, normalized_page_point, page_index_from_input,
+    paint_autoscroll_marker, pointer_over_any_rect, scroll_area_state_id,
+    single_page_centered_offset, single_page_geometry, single_page_wheel_steps, update_autoscroll,
 };
 #[cfg(test)]
-use navigation::{AutoscrollState, SinglePageWheelState, autoscroll_velocity};
-#[cfg(test)]
+use navigation::{AutoscrollState, SinglePageWheelState};
 use rendering::{
-    closest_provisional_tile_keys, logical_tile_rect, prioritized_tile_specs,
-    tile_specs_intersecting_viewport,
+    paint_page_tiles, single_page_tile_requests, take_rgba_image, tile_requests_for_page,
+    tile_result_is_current,
 };
-use rendering::{paint_page_tiles, single_page_tile_requests, tile_requests_for_page};
-#[cfg(test)]
-use search::{
-    SearchCursor, next_search_match, search_match_anchor, search_page_order,
-    search_result_is_current,
-};
-use search::{SearchState, search_match_ordinal, search_query_id};
-use workspace::{
-    SplitRects, split_drop_highlight, split_drop_placement, split_rects, tab_insertion_index,
-};
+use search::search_query_id;
 
 // 詳細確認と全体表示の両方を覆いつつ、誤ったホイール操作で
 // ラスター割り当てが無制限に要求されない範囲に制限する。
@@ -104,27 +111,6 @@ const ZOOM_CHANGE_EPSILON: f32 = 0.001;
 // Fit 表示のgeometryは即時更新するが、連続リサイズ中の中間倍率を MuPDF へ渡さない。
 // 125 ms は操作終了後の鮮明化を遅らせず、一般的なリサイズの連続フレームをまとめられる。
 const FIT_RENDER_DEBOUNCE_DELAY: Duration = Duration::from_millis(125);
-
-// egui の操作領域の最小高さ 18 ポイントを保ち、24 ポイントの閉じる操作領域と
-// 最小幅でも読めるタイトル領域を確保し、従来無制限だったファイル名を
-// 一般的なデスクトップのタブ幅に収める。
-const TAB_MIN_WIDTH: f32 = 96.0;
-const TAB_MAX_WIDTH: f32 = 240.0;
-const TAB_HEIGHT: f32 = 24.0;
-const TAB_HORIZONTAL_PADDING: f32 = 8.0;
-const TAB_CLOSE_WIDTH: f32 = 24.0;
-const TAB_CONTENT_GAP: f32 = 4.0;
-const TAB_ITEM_SPACING: f32 = 1.0;
-
-// 8 ポイントのベクター X は 24 ポイントの閉じる操作領域内で判読でき、
-// 最小タブ高さでも周囲に十分なホバー時の塗りを残せる。
-const TAB_CLOSE_ICON_HALF_SIZE: f32 = 4.0;
-const TAB_CLOSE_ICON_STROKE_WIDTH: f32 = 1.5;
-
-// ドラッグ中のタブ影がポインターとdrop境界を隠さず、通常タブと同程度の
-// 情報量を保つための論理ポイント値。
-const TAB_DRAG_PREVIEW_OFFSET: f32 = 12.0;
-const TAB_DRAG_PREVIEW_PADDING: f32 = 8.0;
 
 // 最初の 3 桁分を確保してツールバーの列幅を安定させる。長い文書では必要な
 // 桁数をすべて測定し、ページ入力を切り詰めたり拒否したりしない。
@@ -140,10 +126,6 @@ const THUMBNAIL_BUDGET_BYTES: usize = 32 * 1_024 * 1_024;
 const THUMBNAIL_MAX_WIDTH: u32 = 160;
 const THUMBNAIL_MAX_HEIGHT: u32 = 220;
 const THUMBNAIL_ROW_HEIGHT: f32 = 248.0;
-
-// リリース性能マトリクスでは、8 ページが最初の結果とキャンセル境界を最短にし、
-// 全体のスキャン時間も増やさなかった。
-const HIGHLIGHT_INDEX_BATCH_PAGES: usize = 8;
 
 // 高精度デバイスは離散的なホイール段階ではなくポイント差分を送る。
 // 24 論理ポイントなら端での偶発的な動きを除外しつつ、意図した短いトラックパッド
@@ -178,6 +160,7 @@ const ZOOM_INPUT_GROUP_IDLE_SECONDS: f64 = 0.250;
 // N-05 はプロセスの安定目標を 512 MiB と定める。サスペンドはこの上限を超えた後だけ
 // 許可し、通常のタブ切り替えでは文書を保持する。
 const RESIDENT_MEMORY_SUSPEND_THRESHOLD_BYTES: usize = 512 * 1_024 * 1_024;
+const RESIDENT_MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
 const ACTIVE_REPAINT_DELAY: Duration = Duration::from_millis(33);
 const EXTERNAL_WAIT_REPAINT_DELAY: Duration = Duration::from_millis(300);
@@ -241,6 +224,7 @@ pub(crate) struct PrototypeApp {
     copy_shortcut_active: bool,
     arrow_navigation: ArrowNavigationState,
     last_external_check: Instant,
+    resident_memory_sample: Option<(Instant, Option<usize>)>,
 }
 
 struct DocumentTab {
@@ -249,11 +233,12 @@ struct DocumentTab {
     state: DocumentState,
     last_selected_sequence: u64,
     info: Option<DocumentInfo>,
+    continuous_layout: ContinuousLayoutCache,
     error: Option<String>,
     outline: Option<Vec<OutlineItem>>,
     outline_requested: bool,
     outline_in_flight: bool,
-    tiles: HashMap<TileCacheKey, CachedTile>,
+    tiles: rendering::TileCache,
     pending_tiles: HashMap<TileCacheKey, TileRequest>,
     wanted_tiles: HashSet<TileCacheKey>,
     visible_tiles: HashSet<TileCacheKey>,
@@ -283,6 +268,7 @@ struct DocumentTab {
     failed_thumbnails: HashSet<ThumbnailCacheKey>,
     thumbnail_generation: u64,
     search: SearchState,
+    search_ime_composing: bool,
     page_input: String,
     page_input_error: Option<String>,
     view: ViewState,
@@ -308,46 +294,12 @@ struct ExternalConflict {
     version: DocumentVersion,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ExternalPollInput {
-    expected: DocumentVersion,
-    current: Option<DocumentVersion>,
-    previous_candidate: Option<(DocumentVersion, u8)>,
-    failed_version: Option<DocumentVersion>,
-    reload_in_flight: bool,
-    suspended: bool,
-    has_unsaved_changes: bool,
-    editor_dirty: bool,
-    conflict_pending: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ExternalPollAction {
-    Synchronized,
-    ScanRename,
-    Wait((DocumentVersion, u8)),
-    Conflict((DocumentVersion, u8)),
-    Resume((DocumentVersion, u8)),
-    Reload((DocumentVersion, u8)),
-}
-
 struct RenameScanResult {
     document_id: u64,
     path: PathBuf,
     expected: DocumentVersion,
     observed_current: Option<DocumentVersion>,
     candidate: Option<(PathBuf, DocumentVersion)>,
-}
-
-struct HighlightIndexState {
-    generation: u64,
-    revision: Option<u64>,
-    total_pages: usize,
-    pages: BTreeMap<usize, Vec<AnnotationSummary>>,
-    in_flight: Option<HighlightIndexRequest>,
-    refresh_page: Option<usize>,
-    started: bool,
-    error: Option<String>,
 }
 
 #[derive(Default)]
@@ -362,87 +314,6 @@ enum SaveAsState {
 struct SaveAsRequest {
     path: PathBuf,
     expected_destination: Option<DocumentVersion>,
-}
-
-impl Default for HighlightIndexState {
-    fn default() -> Self {
-        Self {
-            generation: 1,
-            revision: None,
-            total_pages: 0,
-            pages: BTreeMap::new(),
-            in_flight: None,
-            refresh_page: None,
-            started: false,
-            error: None,
-        }
-    }
-}
-
-fn next_highlight_index_request(index: &HighlightIndexState) -> Option<HighlightIndexRequest> {
-    if !index.started || index.in_flight.is_some() || index.error.is_some() {
-        return None;
-    }
-    let revision = index.revision?;
-    let (first_page, page_count) = if let Some(page_index) = index.refresh_page {
-        (page_index, 1)
-    } else {
-        let first_page =
-            (0..index.total_pages).find(|page_index| !index.pages.contains_key(page_index))?;
-        let page_count = (first_page..index.total_pages)
-            .take_while(|page_index| !index.pages.contains_key(page_index))
-            .take(HIGHLIGHT_INDEX_BATCH_PAGES)
-            .count();
-        (first_page, page_count)
-    };
-    Some(HighlightIndexRequest {
-        generation: index.generation,
-        expected_revision: revision,
-        first_page,
-        page_count,
-    })
-}
-
-/// 保留中の要求と完全に一致する応答の場合だけページ行を置き換える。
-fn apply_highlight_index_batch(
-    index: &mut HighlightIndexState,
-    batch: HighlightIndexBatch,
-) -> bool {
-    let request = HighlightIndexRequest {
-        generation: batch.generation,
-        expected_revision: batch.revision,
-        first_page: batch
-            .pages
-            .first()
-            .map_or(batch.total_pages, |page| page.page_index),
-        page_count: batch.pages.len(),
-    };
-    let current = index.in_flight == Some(request)
-        && index.generation == batch.generation
-        && index.revision == Some(batch.revision)
-        && index.total_pages == batch.total_pages;
-    if !current {
-        return false;
-    }
-
-    index.in_flight = None;
-    for page in batch.pages {
-        if index.refresh_page == Some(page.page_index) {
-            index.refresh_page = None;
-        }
-        index.pages.insert(page.page_index, page.highlights);
-    }
-    true
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DocumentState {
-    Opening,
-    ReadyClean,
-    ReadyDirty,
-    Saving,
-    Suspended,
-    Error,
 }
 
 struct CachedTile {
@@ -490,7 +361,7 @@ struct TileCacheKey {
 }
 
 /// タイル座標を除いた、同じラスターとして暫定表示できる恒久的な同一性。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct TileRenderIdentity {
     document_id: u64,
     page_index: usize,
@@ -512,8 +383,16 @@ impl TileRenderIdentity {
         }
     }
 
-    fn matches(self, key: TileCacheKey) -> bool {
-        self == Self::from_key(key)
+    fn tile_key(self, spec: TileSpec) -> TileCacheKey {
+        TileCacheKey {
+            document_id: self.document_id,
+            page_index: self.page_index,
+            zoom_bits: self.zoom_bits,
+            pixels_per_point_bits: self.pixels_per_point_bits,
+            rotation_quarter_turns: self.rotation_quarter_turns,
+            revision: self.revision,
+            spec,
+        }
     }
 }
 
@@ -651,14 +530,6 @@ fn restored_entry_focus(entry: &RestoredTabEntry) -> Option<TabId> {
     }
 }
 
-fn foreground_layer_blocks_pane_input(layer: Option<LayerId>) -> bool {
-    layer.is_some_and(|layer| {
-        // MiddleはWindow、Foregroundは注釈editorやpopupが使用する。Tooltipは
-        // 操作対象ではないため、タブdrop先の探索を妨げない。
-        matches!(layer.order, egui::Order::Middle | egui::Order::Foreground)
-    })
-}
-
 #[cfg(debug_assertions)]
 #[derive(Default)]
 struct RenderPerformance {
@@ -687,42 +558,8 @@ struct ZoomPerformance {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct TabContentRects {
-    selection: Rect,
-    title: Rect,
-    close: Rect,
-}
-
-#[derive(Clone, Copy, Debug)]
 struct TabDragState {
     source: TabDragSource,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum TabDragSource {
-    Tab(TabId),
-    Group(SplitGroupId),
-}
-
-#[derive(Clone, Copy, Debug)]
-enum SplitMenuAction {
-    SetDirection(SplitGroupId, SplitDirection),
-    Swap(SplitGroupId),
-    Unsplit(SplitGroupId),
-}
-
-#[derive(Debug)]
-struct TabBarOutput {
-    bar_rect: Rect,
-    entry_rects: Vec<Rect>,
-    tab_rects: Vec<Rect>,
-    tab_ids: Vec<TabId>,
-    group_rects: Vec<(SplitGroupId, Rect)>,
-    select: Option<TabId>,
-    close: Option<TabId>,
-    drag_started: Option<TabDragSource>,
-    drag_released: bool,
-    menu_action: Option<SplitMenuAction>,
 }
 
 #[derive(Debug)]
@@ -730,168 +567,6 @@ struct PaneUiOutput {
     side: SplitSide,
     tab_id: TabId,
     pdf_rect: Rect,
-}
-
-struct TabPaintState<'a> {
-    selected: bool,
-    focused: bool,
-    can_close: bool,
-    select_response: &'a egui::Response,
-    close_response: &'a egui::Response,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TabPointerAction {
-    Select,
-    Close,
-}
-
-fn tab_pointer_action(primary_clicked: bool, middle_clicked: bool) -> Option<TabPointerAction> {
-    if middle_clicked {
-        Some(TabPointerAction::Close)
-    } else if primary_clicked {
-        Some(TabPointerAction::Select)
-    } else {
-        None
-    }
-}
-
-/// 水平スクロールへ移行する場合も含め、均等なタブ幅を返す。
-fn tab_width_for_count(
-    available_width: f32,
-    tab_count: usize,
-    item_spacing: f32,
-    minimum_width: f32,
-    maximum_width: f32,
-) -> f32 {
-    if tab_count == 0 {
-        return 0.0;
-    }
-    let spacing_total = item_spacing * tab_count.saturating_sub(1) as f32;
-    let width_for_tabs = (available_width - spacing_total).max(0.0);
-    let equal_width = width_for_tabs / tab_count as f32;
-    equal_width.clamp(minimum_width, maximum_width)
-}
-
-fn tab_reveal_for_selection_change(previous: Option<usize>, selected: usize) -> Option<usize> {
-    (previous != Some(selected)).then_some(selected)
-}
-
-fn tab_reveal_after_close(
-    previous: Option<usize>,
-    closed: usize,
-    current: Option<usize>,
-) -> Option<usize> {
-    let selected_document_changed = previous == Some(closed);
-    selected_document_changed.then_some(current).flatten()
-}
-
-/// 残りのタブ幅をテキストへ割り当てる前に閉じる操作領域を確保する。
-fn tab_content_rects(
-    tab_rect: Rect,
-    horizontal_padding: f32,
-    close_width: f32,
-    content_gap: f32,
-) -> TabContentRects {
-    let close = Rect::from_min_max(
-        Pos2::new(tab_rect.right() - close_width, tab_rect.top()),
-        tab_rect.right_bottom(),
-    );
-    let title = Rect::from_min_max(
-        Pos2::new(tab_rect.left() + horizontal_padding, tab_rect.top()),
-        Pos2::new(close.left() - content_gap, tab_rect.bottom()),
-    );
-    let selection = Rect::from_min_max(tab_rect.min, Pos2::new(close.left(), tab_rect.bottom()));
-    TabContentRects {
-        selection,
-        title,
-        close,
-    }
-}
-
-fn paint_document_tab(
-    ui: &egui::Ui,
-    tab_rect: Rect,
-    content: TabContentRects,
-    title: &str,
-    state: TabPaintState<'_>,
-) {
-    let pointer_over_tab = state.select_response.hovered() || state.close_response.hovered();
-    let (background, outline) = if state.selected {
-        (
-            ui.visuals().selection.bg_fill,
-            ui.visuals().selection.stroke,
-        )
-    } else if pointer_over_tab {
-        let hovered = &ui.visuals().widgets.hovered;
-        (hovered.weak_bg_fill, hovered.bg_stroke)
-    } else {
-        let inactive = &ui.visuals().widgets.inactive;
-        (inactive.weak_bg_fill, inactive.bg_stroke)
-    };
-    ui.painter()
-        .rect(tab_rect, 4.0, background, outline, StrokeKind::Inside);
-    if state.selected && state.focused {
-        // 両ペインにはそれぞれ選択タブがあるため、共通UIの対象だけを下線で区別する。
-        ui.painter().line_segment(
-            [tab_rect.left_bottom(), tab_rect.right_bottom()],
-            Stroke::new(2.0, ui.visuals().selection.stroke.color),
-        );
-    }
-
-    let text_color = if state.selected {
-        ui.visuals().strong_text_color()
-    } else {
-        ui.visuals().text_color()
-    };
-    let mut title_job = egui::text::LayoutJob::single_section(
-        title.to_owned(),
-        egui::TextFormat {
-            font_id: egui::TextStyle::Button.resolve(ui.style()),
-            color: text_color,
-            ..Default::default()
-        },
-    );
-    title_job.wrap = egui::epaint::text::TextWrapping::truncate_at_width(content.title.width());
-    let title_galley = ui.fonts_mut(|fonts| fonts.layout_job(title_job));
-    let title_position = Pos2::new(
-        content.title.left(),
-        content.title.center().y - title_galley.size().y / 2.0,
-    );
-    ui.painter()
-        .with_clip_rect(content.title)
-        .galley(title_position, title_galley, text_color);
-
-    // 閉じる領域はタブ背景を共有し、ホバー時だけ局所的に塗る。旧来の枠付きボタンを
-    // 再現せずに、操作箇所を見つけられるようにする。
-    if state.can_close && state.close_response.hovered() {
-        ui.painter().rect_filled(
-            content.close.shrink(2.0),
-            3.0,
-            ui.visuals().widgets.hovered.weak_bg_fill,
-        );
-    }
-    let close_color = if state.can_close {
-        text_color
-    } else {
-        ui.visuals().weak_text_color()
-    };
-    let close_stroke = Stroke::new(TAB_CLOSE_ICON_STROKE_WIDTH, close_color);
-    for segment in close_icon_segments(content.close) {
-        ui.painter().line_segment(segment, close_stroke);
-    }
-}
-
-fn close_icon_segments(close_rect: Rect) -> [[Pos2; 2]; 2] {
-    let center = close_rect.center();
-    let offset = Vec2::splat(TAB_CLOSE_ICON_HALF_SIZE);
-    [
-        [center - offset, center + offset],
-        [
-            center + Vec2::new(-offset.x, offset.y),
-            center + Vec2::new(offset.x, -offset.y),
-        ],
-    ]
 }
 
 impl PrototypeApp {
@@ -1001,6 +676,7 @@ impl PrototypeApp {
             copy_shortcut_active: false,
             arrow_navigation: ArrowNavigationState::default(),
             last_external_check: Instant::now(),
+            resident_memory_sample: None,
         };
         #[cfg(debug_assertions)]
         if restoring_session {
@@ -1079,8 +755,8 @@ impl PrototypeApp {
                         .values()
                         .map(Vec::len)
                         .sum(),
-                    search_pages: document.search.pages.len(),
-                    search_matches: document.search.pages.values().map(Vec::len).sum(),
+                    search_pages: document.search.pages().len(),
+                    search_matches: document.search.match_count(),
                 };
                 let worker = document
                     .service
@@ -1107,7 +783,7 @@ impl PrototypeApp {
         diagnostics::DiagnosticsSnapshot::from_documents(
             // memory-stats の physical_mem は Linux/macOS では RSS、Windows では Working Set
             // に対応するため、値の意味を変換せずそのまま記録する。
-            memory_stats::memory_stats().map(|memory| memory.physical_mem),
+            self.resident_memory_sample.and_then(|(_, bytes)| bytes),
             diagnostics::LruSnapshot {
                 count: self.gpu_lru.len(),
                 current_weight_bytes: self.gpu_lru.current_bytes(),
@@ -1179,6 +855,7 @@ impl PrototypeApp {
             }
         }
         if self.diagnostics.sample_due(now) {
+            self.refresh_resident_memory(now);
             let snapshot = self.collect_diagnostics_snapshot();
             self.diagnostics.sample(now, &snapshot);
         }
@@ -1485,7 +1162,10 @@ impl PrototypeApp {
         }
 
         let previous = self.tabs.tabs()[index].path().to_path_buf();
-        if self.tabs.rebind_path(index, &renamed).is_err() {
+        let Ok(canonical_path) = canonical_document_path(&renamed) else {
+            return;
+        };
+        if self.tabs.replace_path(index, canonical_path).is_err() {
             return;
         }
         let expected = self.documents[index]
@@ -1875,7 +1555,7 @@ impl PrototypeApp {
 
         let previously_active = self.active_index();
         let previously_visible = self.visible_indices();
-        match self.tabs.open(&path) {
+        match canonical_document_path(&path).map(|path| self.tabs.open(path)) {
             Ok(OpenTabResult::Opened(index)) => {
                 let canonical_path = self.tabs.tabs()[index].path().to_path_buf();
                 let document_id = self.next_document_id;
@@ -2061,7 +1741,7 @@ impl PrototypeApp {
             } else if context.memory(|memory| memory.has_focus(query_id)) {
                 context.memory_mut(|memory| memory.surrender_focus(query_id));
             } else if !self.documents[index].search.query.is_empty()
-                || !self.documents[index].search.pages.is_empty()
+                || !self.documents[index].search.pages().is_empty()
             {
                 self.documents[index].search.query.clear();
                 self.cancel_search(index);
@@ -2194,7 +1874,7 @@ impl PrototypeApp {
             || self.window_close_pending
             || self.close_all_pending
             || self.about_open
-            || self.documents.iter().any(|tab| tab.search.ime_composing)
+            || self.documents.iter().any(|tab| tab.search_ime_composing)
             || context.input(|input| {
                 !input.focused
                     || input.modifiers.any()
@@ -2327,14 +2007,9 @@ impl PrototypeApp {
             self.documents[previous_visible].fit_render_deadline = None;
             self.documents[previous_visible].invalidate_text_snapshots();
             self.documents[previous_visible].invalidate_annotation_pages();
-            self.documents[previous_visible].search.generation = self.documents[previous_visible]
-                .search
-                .generation
-                .wrapping_add(1);
-            let generation = self.documents[previous_visible].search.generation;
+            let generation = self.documents[previous_visible].search.interrupt();
             let _queued = self.documents[previous_visible]
                 .send(DocumentCommand::SetSearchGeneration(generation));
-            self.documents[previous_visible].search.in_progress = false;
         }
 
         self.sync_pane_viewports();
@@ -2390,11 +2065,27 @@ impl PrototypeApp {
         }
     }
 
+    fn refresh_resident_memory(&mut self, now: Instant) -> bool {
+        if self.resident_memory_sample.is_some_and(|(sampled_at, _)| {
+            now.saturating_duration_since(sampled_at) < RESIDENT_MEMORY_SAMPLE_INTERVAL
+        }) {
+            return false;
+        }
+        self.resident_memory_sample = Some((
+            now,
+            memory_stats::memory_stats().map(|memory| memory.physical_mem),
+        ));
+        true
+    }
+
     fn maybe_suspend_inactive_document(&mut self) {
-        let Some(memory) = memory_stats::memory_stats() else {
+        if !self.refresh_resident_memory(Instant::now()) {
+            return;
+        }
+        let Some((_, Some(bytes))) = self.resident_memory_sample else {
             return;
         };
-        if memory.physical_mem <= RESIDENT_MEMORY_SUSPEND_THRESHOLD_BYTES {
+        if bytes <= RESIDENT_MEMORY_SUSPEND_THRESHOLD_BYTES {
             return;
         }
 
@@ -2417,12 +2108,7 @@ impl PrototypeApp {
             return;
         };
 
-        let keys = self.documents[index]
-            .tiles
-            .keys()
-            .copied()
-            .collect::<Vec<_>>();
-        for key in keys {
+        for key in self.documents[index].tiles.keys() {
             self.gpu_lru.remove(&key);
         }
         let thumbnail_keys = self.documents[index]
@@ -2436,7 +2122,7 @@ impl PrototypeApp {
         self.documents[index].suspend();
         self.status = format!(
             "Suspended inactive tab to reduce resident memory ({:.1} MiB)",
-            memory.physical_mem as f64 / 1_048_576.0
+            bytes as f64 / 1_048_576.0
         );
     }
 
@@ -2633,7 +2319,7 @@ impl PrototypeApp {
         }
         let was_restoring = self.documents[index].restoring_from_session;
         for key in self.documents[index].tiles.keys() {
-            self.gpu_lru.remove(key);
+            self.gpu_lru.remove(&key);
         }
         for key in self.documents[index].thumbnails.keys() {
             self.thumbnail_lru.remove(key);
@@ -3505,299 +3191,29 @@ impl PrototypeApp {
             return None;
         }
 
-        let entries = self.tabs.entries().to_vec();
-        let active_tab = self.tabs.active_tab_id();
         let tab_to_reveal = self.tab_to_reveal.take();
-        let mut output = None;
-        egui::Panel::top("tabs").show(root_ui, |ui| {
-            let bar_size = Vec2::new(ui.available_width(), TAB_HEIGHT);
-            let (bar_rect, _) = ui.allocate_exact_size(bar_size, Sense::hover());
-            let member_count = entries.iter().map(|entry| entry.tab_ids().len()).sum();
-            let tab_width = tab_width_for_count(
-                ui.available_width(),
-                entries.len(),
-                TAB_ITEM_SPACING,
-                TAB_MIN_WIDTH,
-                TAB_MAX_WIDTH,
-            );
-            let mut result = TabBarOutput {
-                bar_rect,
-                entry_rects: Vec::with_capacity(entries.len()),
-                tab_rects: Vec::with_capacity(member_count),
-                tab_ids: Vec::with_capacity(member_count),
-                group_rects: Vec::new(),
-                select: None,
-                close: None,
-                drag_started: None,
-                drag_released: false,
-                menu_action: None,
-            };
-            ui.scope_builder(
-                UiBuilder::new()
-                    .id_salt("shared-tab-bar")
-                    .max_rect(bar_rect),
-                |ui| {
-                    egui::ScrollArea::horizontal()
-                        .id_salt("shared-tabs-scroll")
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = TAB_ITEM_SPACING;
-                                for entry in &entries {
-                                    match entry {
-                                        TabEntry::Single(tab_id) => {
-                                            let (rect, response) = ui.allocate_exact_size(
-                                                Vec2::new(tab_width, TAB_HEIGHT),
-                                                Sense::hover(),
-                                            );
-                                            result.entry_rects.push(rect);
-                                            result.tab_rects.push(rect);
-                                            result.tab_ids.push(*tab_id);
-                                            let selected = active_tab == Some(*tab_id);
-                                            let (select, close, can_close) = self.paint_tab_member(
-                                                ui, *tab_id, rect, selected, selected,
-                                            );
-                                            if selected
-                                                && tab_to_reveal
-                                                    == self.tabs.tab_registry_index(*tab_id)
-                                            {
-                                                response.scroll_to_me(None);
-                                            }
-                                            Self::collect_tab_pointer_actions(
-                                                *tab_id,
-                                                &select,
-                                                &close,
-                                                can_close,
-                                                &mut result,
-                                            );
-                                        }
-                                        TabEntry::Split(group) => {
-                                            const GROUP_HANDLE_HIT_WIDTH: f32 = 18.0;
-                                            // 分割セットは通常タブと同じ外幅を二等分する。中央の見た目は
-                                            // 境界線だけにしつつ、セット移動用の当たり判定は広く保つ。
-                                            let member_width = tab_width / 2.0;
-                                            let (group_rect, response) = ui.allocate_exact_size(
-                                                Vec2::new(tab_width, TAB_HEIGHT),
-                                                Sense::hover(),
-                                            );
-                                            let first_rect = Rect::from_min_max(
-                                                group_rect.min,
-                                                pos2(
-                                                    group_rect.left() + member_width,
-                                                    group_rect.bottom(),
-                                                ),
-                                            );
-                                            let handle_rect = Rect::from_center_size(
-                                                group_rect.center(),
-                                                Vec2::new(GROUP_HANDLE_HIT_WIDTH, TAB_HEIGHT),
-                                            );
-                                            let second_rect = Rect::from_min_max(
-                                                pos2(first_rect.right(), group_rect.top()),
-                                                group_rect.max,
-                                            );
-                                            result.entry_rects.push(group_rect);
-                                            result.group_rects.push((group.id(), group_rect));
-                                            let active_group = group
-                                                .tabs()
-                                                .contains(&active_tab.unwrap_or(group.tabs()[0]));
-                                            for (side, tab_rect) in [
-                                                (SplitSide::First, first_rect),
-                                                (SplitSide::Second, second_rect),
-                                            ] {
-                                                let tab_id = group.tab(side);
-                                                result.tab_rects.push(tab_rect);
-                                                result.tab_ids.push(tab_id);
-                                                let focused = active_tab == Some(tab_id);
-                                                let (select, close, can_close) = self
-                                                    .paint_tab_member(
-                                                        ui, tab_id, tab_rect, focused, focused,
-                                                    );
-                                                Self::split_context_menu(
-                                                    &select,
-                                                    group.id(),
-                                                    &mut result.menu_action,
-                                                );
-                                                Self::collect_tab_pointer_actions(
-                                                    tab_id,
-                                                    &select,
-                                                    &close,
-                                                    can_close,
-                                                    &mut result,
-                                                );
-                                            }
-                                            let group_stroke = if active_group {
-                                                ui.visuals().selection.stroke
-                                            } else {
-                                                ui.visuals().widgets.inactive.bg_stroke
-                                            };
-                                            ui.painter().rect_stroke(
-                                                group_rect,
-                                                4.0,
-                                                group_stroke,
-                                                StrokeKind::Inside,
-                                            );
-                                            ui.painter().line_segment(
-                                                [
-                                                    pos2(group_rect.center().x, group_rect.top()),
-                                                    pos2(
-                                                        group_rect.center().x,
-                                                        group_rect.bottom(),
-                                                    ),
-                                                ],
-                                                group_stroke,
-                                            );
-                                            let handle = ui
-                                                .interact(
-                                                    handle_rect,
-                                                    ui.id()
-                                                        .with(("split-group-handle", group.id())),
-                                                    Sense::click_and_drag(),
-                                                )
-                                                .on_hover_text("分割セットを移動");
-                                            Self::split_context_menu(
-                                                &handle,
-                                                group.id(),
-                                                &mut result.menu_action,
-                                            );
-                                            if handle.drag_started_by(PointerButton::Primary) {
-                                                result.drag_started =
-                                                    Some(TabDragSource::Group(group.id()));
-                                            }
-                                            result.drag_released |=
-                                                handle.drag_stopped_by(PointerButton::Primary);
-                                            if active_group && tab_to_reveal.is_some() {
-                                                response.scroll_to_me(None);
-                                            }
-                                        }
-                                    }
-                                }
-                            });
-                        });
-                },
-            );
-            self.apply_tab_bar_actions(&result);
-            self.paint_tab_insertion_feedback(ui, &result);
-            output = Some(result);
-        });
-        output
-    }
-
-    fn paint_tab_member(
-        &self,
-        ui: &mut egui::Ui,
-        tab_id: TabId,
-        tab_rect: Rect,
-        selected: bool,
-        focused: bool,
-    ) -> (egui::Response, egui::Response, bool) {
-        let index = self
-            .tabs
-            .tab_registry_index(tab_id)
-            .expect("displayed tab must exist in document registry");
-        let tab = &self.tabs.tabs()[index];
         let editor_dirty_document = self
             .annotation_editor
             .as_ref()
             .filter(|editor| editor.is_dirty() || editor.mutation_in_flight)
             .map(|editor| editor.document_id);
-        let dirty = self.documents[index].has_unsaved_changes()
-            || editor_dirty_document == Some(self.documents[index].document_id);
-        let marker = if dirty { "● " } else { "" };
-        let title = tab
-            .path()
-            .file_name()
-            .map(|name| name.to_string_lossy())
-            .unwrap_or_else(|| tab.path().as_os_str().to_string_lossy());
-        let content = tab_content_rects(
-            tab_rect,
-            TAB_HORIZONTAL_PADDING,
-            TAB_CLOSE_WIDTH,
-            TAB_CONTENT_GAP,
-        );
-        let widget_id = ui.id().with(("document-tab", tab_id));
-        let select_response = ui
-            .interact(
-                content.selection,
-                widget_id.with("select"),
-                Sense::click_and_drag(),
-            )
-            .on_hover_text(tab.path().display().to_string());
-        let can_close = !self.documents[index].is_printing();
-        let close_response = ui.interact(
-            content.close,
-            widget_id.with("close"),
-            if can_close {
-                Sense::click()
-            } else {
-                Sense::hover()
-            },
-        );
-        paint_document_tab(
-            ui,
-            tab_rect,
-            content,
-            &format!("{marker}{title}"),
-            TabPaintState {
-                selected,
-                focused,
-                can_close,
-                select_response: &select_response,
-                close_response: &close_response,
-            },
-        );
-        (select_response, close_response, can_close)
-    }
-
-    fn collect_tab_pointer_actions(
-        tab_id: TabId,
-        select: &egui::Response,
-        close: &egui::Response,
-        can_close: bool,
-        output: &mut TabBarOutput,
-    ) {
-        if select.drag_started_by(PointerButton::Primary) {
-            output.drag_started = Some(TabDragSource::Tab(tab_id));
-        }
-        output.drag_released |= select.drag_stopped_by(PointerButton::Primary);
-        match tab_pointer_action(select.clicked(), select.clicked_by(PointerButton::Middle)) {
-            Some(TabPointerAction::Select) => output.select = Some(tab_id),
-            Some(TabPointerAction::Close) if can_close => output.close = Some(tab_id),
-            Some(TabPointerAction::Close) | None => {}
-        }
-        if can_close && close.clicked() {
-            output.close = Some(tab_id);
-        }
-    }
-
-    fn split_context_menu(
-        response: &egui::Response,
-        group_id: SplitGroupId,
-        action: &mut Option<SplitMenuAction>,
-    ) {
-        response.context_menu(|ui| {
-            if ui.button("左右に並べる").clicked() {
-                *action = Some(SplitMenuAction::SetDirection(
-                    group_id,
-                    SplitDirection::Horizontal,
-                ));
-                ui.close();
+        let mut output = None;
+        egui::Panel::top("tabs").show(root_ui, |ui| {
+            let result = show_tab_bar(ui, &self.tabs, tab_to_reveal, |index| {
+                let document = &self.documents[index];
+                TabPresentation {
+                    dirty: document.has_unsaved_changes()
+                        || editor_dirty_document == Some(document.document_id),
+                    can_close: !document.is_printing(),
+                }
+            });
+            self.apply_tab_bar_actions(&result);
+            if self.tab_drag.is_some() {
+                paint_tab_insertion_feedback(ui, &result);
             }
-            if ui.button("上下に並べる").clicked() {
-                *action = Some(SplitMenuAction::SetDirection(
-                    group_id,
-                    SplitDirection::Vertical,
-                ));
-                ui.close();
-            }
-            if ui.button("配置を入れ替える").clicked() {
-                *action = Some(SplitMenuAction::Swap(group_id));
-                ui.close();
-            }
-            ui.separator();
-            if ui.button("分割を解除").clicked() {
-                *action = Some(SplitMenuAction::Unsplit(group_id));
-                ui.close();
-            }
+            output = Some(result);
         });
+        output
     }
 
     fn menu_bar(&mut self, root_ui: &mut egui::Ui) {
@@ -4269,7 +3685,9 @@ impl PrototypeApp {
                         }
                         ui.separator();
 
-                        let search = &mut self.documents[index].search;
+                        let tab = &mut self.documents[index];
+                        let search = &mut tab.search;
+                        let ime_composing = &mut tab.search_ime_composing;
                         let response = ui.add_sized(
                             [180.0, TOOLBAR_CONTROL_HEIGHT],
                             toolbar_singleline_text_edit(&mut search.query)
@@ -4286,7 +3704,7 @@ impl PrototypeApp {
                                 .hint_text("PDF内を検索"),
                         );
                         search_changed = response.changed();
-                        let ime_was_composing = search.ime_composing;
+                        let ime_was_composing = *ime_composing;
                         // 合成外の空 Preedit/Commit は egui も無視するため、通常の Enter を妨げない。
                         let ime_event = if response.has_focus() {
                             ui.input(|input| {
@@ -4294,12 +3712,12 @@ impl PrototypeApp {
                                 for event in &input.events {
                                     match event {
                                         Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
-                                            ime_event |= !text.is_empty() || search.ime_composing;
-                                            search.ime_composing = !text.is_empty();
+                                            ime_event |= !text.is_empty() || *ime_composing;
+                                            *ime_composing = !text.is_empty();
                                         }
                                         Event::Ime(egui::ImeEvent::Commit(text)) => {
-                                            ime_event |= !text.is_empty() || search.ime_composing;
-                                            search.ime_composing = false;
+                                            ime_event |= !text.is_empty() || *ime_composing;
+                                            *ime_composing = false;
                                         }
                                         _ => {}
                                     }
@@ -4307,7 +3725,7 @@ impl PrototypeApp {
                                 ime_event
                             })
                         } else {
-                            search.ime_composing = false;
+                            *ime_composing = false;
                             false
                         };
                         let enter = ui.input(|input| input.key_pressed(Key::Enter));
@@ -4338,10 +3756,8 @@ impl PrototypeApp {
                                 ui.painter().line_segment(segment, Stroke::new(1.5, color));
                             }
                         }
-                        let match_count = search.pages.values().map(Vec::len).sum::<usize>();
-                        let selected = search
-                            .selected
-                            .and_then(|cursor| search_match_ordinal(&search.pages, cursor));
+                        let match_count = search.match_count();
+                        let selected = search.selected.and_then(|cursor| search.ordinal(cursor));
                         let count = format!("{} / {match_count}", selected.unwrap_or(0));
                         let progress = if search.in_progress {
                             format!("{count} · {}/{}", search.completed_pages, page_count)
@@ -4614,11 +4030,11 @@ impl PrototypeApp {
             if let Some(error) = app_error.as_deref() {
                 ui.horizontal(|ui| {
                     ui.colored_label(Color32::LIGHT_RED, error);
-                    if ui
-                        .small_button("×")
-                        .on_hover_text("エラーを閉じる")
-                        .clicked()
-                    {
+                    let dismiss = ui.scope_builder(
+                        UiBuilder::new().id(Id::new("dismiss-app-error")),
+                        |ui| ui.small_button("×").on_hover_text("エラーを閉じる"),
+                    );
+                    if dismiss.inner.clicked() {
                         self.error = None;
                     }
                 });
@@ -4626,11 +4042,11 @@ impl PrototypeApp {
             if let (Some(index), Some(error)) = (active_index, document_error.as_deref()) {
                 ui.horizontal(|ui| {
                     ui.colored_label(Color32::LIGHT_RED, error);
-                    if ui
-                        .small_button("×")
-                        .on_hover_text("エラーを閉じる")
-                        .clicked()
-                    {
+                    let dismiss = ui.scope_builder(
+                        UiBuilder::new().id(Id::new("dismiss-document-error")),
+                        |ui| ui.small_button("×").on_hover_text("エラーを閉じる"),
+                    );
+                    if dismiss.inner.clicked() {
                         self.documents[index].error = None;
                     }
                 });
@@ -4647,7 +4063,11 @@ impl PrototypeApp {
                     self.save_conflicted_document_as(index);
                 }
                 let document_id = self.documents[index].document_id;
-                if ui.button("保存しないで更新").clicked() {
+                let reload = ui.scope_builder(
+                    UiBuilder::new().id(Id::new("discard-and-reload")),
+                    |ui| ui.button("保存しないで更新"),
+                );
+                if reload.inner.clicked() {
                     self.request_conflicted_document_reload_confirmation(document_id);
                 }
             }
@@ -4932,7 +4352,9 @@ impl PrototypeApp {
             }
 
             self.paint_pdf_drop_feedback(ui, tab_bar, &outputs);
-            self.paint_tab_drag_preview(ui);
+            if let Some(drag) = self.tab_drag {
+                paint_tab_drag_preview(ui, &self.tabs, drag.source);
+            }
             self.finish_tab_drag(ui, tab_bar, &outputs);
             ui.allocate_rect(available, Sense::hover());
         });
@@ -5099,43 +4521,6 @@ impl PrototypeApp {
         }
     }
 
-    fn paint_tab_insertion_feedback(&self, ui: &egui::Ui, output: &TabBarOutput) {
-        if self.tab_drag.is_none() {
-            return;
-        }
-        let Some(pointer) = ui.input(|input| input.pointer.hover_pos()) else {
-            return;
-        };
-        if foreground_layer_blocks_pane_input(ui.ctx().layer_id_at(pointer)) {
-            return;
-        }
-        if output.bar_rect.contains(pointer) {
-            let insertion = tab_insertion_index(&output.entry_rects, pointer.x);
-            let line_x = match insertion {
-                0 => output
-                    .entry_rects
-                    .first()
-                    .map_or(output.bar_rect.left(), Rect::left),
-                index if index == output.entry_rects.len() => output
-                    .entry_rects
-                    .last()
-                    .map_or(output.bar_rect.left(), Rect::right),
-                index => {
-                    let previous = output.entry_rects[index - 1].right();
-                    let next = output.entry_rects[index].left();
-                    (previous + next) / 2.0
-                }
-            };
-            ui.painter().line_segment(
-                [
-                    pos2(line_x, output.bar_rect.top()),
-                    pos2(line_x, output.bar_rect.bottom()),
-                ],
-                Stroke::new(2.0, ui.visuals().selection.stroke.color),
-            );
-        }
-    }
-
     fn paint_pdf_drop_feedback(
         &self,
         ui: &egui::Ui,
@@ -5177,91 +4562,6 @@ impl PrototypeApp {
                 ui.visuals().selection.bg_fill.gamma_multiply(0.25),
             );
         }
-    }
-
-    fn tab_drag_preview_label(&self, source: TabDragSource) -> Option<String> {
-        let title = |tab_id| {
-            let index = self.tabs.tab_registry_index(tab_id)?;
-            let path = self.tabs.tabs()[index].path();
-            Some(
-                path.file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.as_os_str().to_string_lossy().into_owned()),
-            )
-        };
-        match source {
-            TabDragSource::Tab(tab_id) => title(tab_id),
-            TabDragSource::Group(group_id) => {
-                let group = self.tabs.split_group(group_id)?;
-                Some(format!(
-                    "{} ｜ {}",
-                    title(group.tab(SplitSide::First))?,
-                    title(group.tab(SplitSide::Second))?
-                ))
-            }
-        }
-    }
-
-    fn paint_tab_drag_preview(&self, ui: &egui::Ui) {
-        let Some(drag) = self.tab_drag else {
-            return;
-        };
-        let Some(pointer) = ui.input(|input| input.pointer.hover_pos()) else {
-            return;
-        };
-        let Some(label) = self.tab_drag_preview_label(drag.source) else {
-            return;
-        };
-
-        let font_id = egui::TextStyle::Button.resolve(ui.style());
-        let text_color = ui.visuals().strong_text_color();
-        let mut title_job = egui::text::LayoutJob::single_section(
-            label,
-            egui::TextFormat {
-                font_id,
-                color: text_color,
-                ..Default::default()
-            },
-        );
-        title_job.wrap = egui::epaint::text::TextWrapping::truncate_at_width(
-            TAB_MAX_WIDTH - TAB_DRAG_PREVIEW_PADDING * 2.0,
-        );
-        let galley = ui.fonts_mut(|fonts| fonts.layout_job(title_job));
-        let preview_size = Vec2::new(galley.size().x + TAB_DRAG_PREVIEW_PADDING * 2.0, TAB_HEIGHT);
-        let bounds = ui.ctx().content_rect();
-        let desired = pointer + Vec2::splat(TAB_DRAG_PREVIEW_OFFSET);
-        // 画面端でも保持中のタイトルが見えるように、ポインターからずらした矩形だけを
-        // content rect内へ制限する。drop判定に使うポインター座標は変更しない。
-        let preview_min = pos2(
-            desired.x.clamp(
-                bounds.left(),
-                (bounds.right() - preview_size.x).max(bounds.left()),
-            ),
-            desired.y.clamp(
-                bounds.top(),
-                (bounds.bottom() - preview_size.y).max(bounds.top()),
-            ),
-        );
-        let preview_rect = Rect::from_min_size(preview_min, preview_size);
-        let painter = ui.ctx().layer_painter(LayerId::new(
-            egui::Order::Tooltip,
-            Id::new("tab-drag-preview"),
-        ));
-        painter.rect(
-            preview_rect,
-            4.0,
-            ui.visuals().selection.bg_fill.gamma_multiply(0.92),
-            ui.visuals().selection.stroke,
-            StrokeKind::Inside,
-        );
-        painter.galley(
-            pos2(
-                preview_rect.left() + TAB_DRAG_PREVIEW_PADDING,
-                preview_rect.center().y - galley.size().y / 2.0,
-            ),
-            galley,
-            text_color,
-        );
     }
 
     fn finish_tab_drag(
@@ -5552,15 +4852,12 @@ impl PrototypeApp {
         let tab = &mut self.documents[index];
         let info = tab.info.as_ref().expect("checked before drawing");
         let path = info.path.clone();
-        let page_bounds = info.page_bounds.clone();
         let revision = info.revision;
+        let page_count = info.page_bounds.len();
         let can_create_highlight = info.highlight_capability.is_allowed() && !tab.print_in_flight;
-        let widest_page = page_bounds
-            .iter()
-            .map(|bounds| bounds.width() * tab.view.zoom)
-            .fold(0.0_f32, f32::max);
-        let content_width = viewport_size.x.max(widest_page + PAGE_GAP * 2.0);
-        let layout = ContinuousLayout::new(&page_bounds, tab.view.zoom, content_width);
+        let (content_width, layout) =
+            tab.continuous_layout
+                .get(&info.page_bounds, revision, tab.view.zoom, viewport_size.x);
         let jump_offset = if let Some(page) = tab.view.scroll_to_page.take() {
             tab.view.restore_anchor = None;
             layout
@@ -5608,28 +4905,31 @@ impl PrototypeApp {
                 visible_viewport.min.y..visible_viewport.max.y,
                 visible_viewport.height(),
             );
-            let mut requests = Vec::new();
-            for page_index in wanted_pages.clone() {
-                let Some(placement) = layout.placement(page_index) else {
-                    continue;
-                };
-                let page_content_rect = Rect::from_min_size(
-                    Pos2::new(placement.x, placement.y),
-                    Vec2::new(placement.width, placement.height),
-                );
-                let Some(mut page_requests) = tile_requests_for_page(
-                    tab,
-                    page_index,
-                    page_bounds[page_index],
-                    page_content_rect,
-                    visible_viewport,
-                    pixels_per_point,
-                ) else {
-                    continue;
-                };
-                requests.append(&mut page_requests);
-            }
             if !tab.fit_render_is_debounced() {
+                let mut requests = Vec::new();
+                for page_index in wanted_pages.clone() {
+                    let Some(placement) = layout.placement(page_index) else {
+                        continue;
+                    };
+                    let page_content_rect = Rect::from_min_size(
+                        Pos2::new(placement.x, placement.y),
+                        Vec2::new(placement.width, placement.height),
+                    );
+                    let Some(mut page_requests) = tile_requests_for_page(
+                        tab,
+                        page_index,
+                        tab.info
+                            .as_ref()
+                            .expect("checked before drawing")
+                            .page_bounds[page_index],
+                        page_content_rect,
+                        visible_viewport,
+                        pixels_per_point,
+                    ) else {
+                        continue;
+                    };
+                    requests.append(&mut page_requests);
+                }
                 tab.prepare_tiles(requests);
             }
 
@@ -5641,9 +4941,14 @@ impl PrototypeApp {
                     ui.max_rect().min + Vec2::new(placement.x, placement.y),
                     Vec2::new(placement.width, placement.height),
                 );
+                let bounds = tab
+                    .info
+                    .as_ref()
+                    .expect("checked before drawing")
+                    .page_bounds[page_index];
                 page_screen_rects.push(screen_rect);
                 paint_page_tiles(ui, screen_rect, page_index, tab, gpu_lru);
-                if let Some(matches) = tab.search.pages.get(&page_index) {
+                if let Some(matches) = tab.search.pages().get(&page_index) {
                     let selected_match = tab
                         .search
                         .selected
@@ -5652,7 +4957,7 @@ impl PrototypeApp {
                     PageViewport::paint_search_matches(
                         ui,
                         screen_rect,
-                        page_bounds[page_index],
+                        bounds,
                         matches,
                         selected_match,
                     );
@@ -5672,7 +4977,7 @@ impl PrototypeApp {
                             PageInteractionInput {
                                 screen_rect,
                                 page_index,
-                                bounds: page_bounds[page_index],
+                                bounds,
                                 text_snapshot: tab.text_snapshots.get(&text_key),
                                 selection: tab.selection.as_ref(),
                                 annotation_page: tab.annotation_pages.get(&annotation_key),
@@ -5749,9 +5054,7 @@ impl PrototypeApp {
             };
             let fits = rect.size()[axis] <= viewport_size[axis];
             if self.arrow_navigation.crosses_page(keyboard, fits, at_edge) {
-                if let Some(target) =
-                    adjacent_page_index(page, page_bounds.len(), keyboard.direction)
-                {
+                if let Some(target) = adjacent_page_index(page, page_count, keyboard.direction) {
                     let center = normalized_page_point(
                         rect,
                         (output.state.offset + viewport_size / 2.0).to_pos2(),
@@ -5885,10 +5188,9 @@ impl PrototypeApp {
         let info = tab.info.as_ref().expect("checked before drawing");
         let path = info.path.clone();
         let revision = info.revision;
-        let page_bounds = info.page_bounds.clone();
-        let page_count = page_bounds.len();
+        let page_count = info.page_bounds.len();
         let page_index = tab.view.current_page;
-        let bounds = page_bounds[page_index];
+        let bounds = info.page_bounds[page_index];
         let can_create_highlight = info.highlight_capability.is_allowed() && !tab.print_in_flight;
         let viewport_size = ui.available_size();
         let geometry = single_page_geometry(bounds, tab.view.zoom, viewport_size);
@@ -5926,20 +5228,25 @@ impl PrototypeApp {
                 page_content_rect.size(),
             );
             page_screen_rect = Some(screen_rect);
-            let requests = single_page_tile_requests(
-                tab,
-                &page_bounds,
-                page_index,
-                page_content_rect,
-                visible_viewport,
-                viewport_size,
-                pixels_per_point,
-            );
             if !tab.fit_render_is_debounced() {
+                let page_bounds = &tab
+                    .info
+                    .as_ref()
+                    .expect("checked before drawing")
+                    .page_bounds;
+                let requests = single_page_tile_requests(
+                    tab,
+                    page_bounds,
+                    page_index,
+                    page_content_rect,
+                    visible_viewport,
+                    viewport_size,
+                    pixels_per_point,
+                );
                 tab.prepare_tiles(requests);
             }
             paint_page_tiles(ui, screen_rect, page_index, tab, gpu_lru);
-            if let Some(matches) = tab.search.pages.get(&page_index) {
+            if let Some(matches) = tab.search.pages().get(&page_index) {
                 let selected_match = tab
                     .search
                     .selected
@@ -6177,11 +5484,12 @@ impl DocumentTab {
             state: DocumentState::Opening,
             last_selected_sequence,
             info: None,
+            continuous_layout: ContinuousLayoutCache::default(),
             error: None,
             outline: None,
             outline_requested: false,
             outline_in_flight: false,
-            tiles: HashMap::new(),
+            tiles: rendering::TileCache::default(),
             pending_tiles: HashMap::new(),
             wanted_tiles: HashSet::new(),
             visible_tiles: HashSet::new(),
@@ -6211,6 +5519,7 @@ impl DocumentTab {
             failed_thumbnails: HashSet::new(),
             thumbnail_generation: 1,
             search: SearchState::default(),
+            search_ime_composing: false,
             page_input: "1".to_owned(),
             page_input_error: None,
             view: restored_view.map_or_else(
@@ -6324,7 +5633,10 @@ impl DocumentTab {
             || self.pending_highlight_refresh_page.is_some()
             || self.has_active_selection_request()
             || self.outline_in_flight
-            || self.view.autoscroll.is_some()
+            || self
+                .view
+                .autoscroll
+                .is_some_and(|state| state.requested_offset.is_some())
             || !self.pending_thumbnails.is_empty()
             || self.search.in_progress
             || self.pending_edits > 0
@@ -6413,20 +5725,20 @@ impl DocumentTab {
         self.invalidate_text_snapshots();
         self.invalidate_annotation_pages();
         self.tiles.clear();
+        self.continuous_layout = ContinuousLayoutCache::default();
         self.thumbnail_generation = self.thumbnail_generation.wrapping_add(1);
         self.pending_thumbnails.clear();
         self.failed_thumbnails.clear();
         self.thumbnails.clear();
-        self.search.generation = self.search.generation.wrapping_add(1);
-        let _queued = self.send(DocumentCommand::SetSearchGeneration(self.search.generation));
-        self.search.in_progress = false;
+        let generation = self.search.interrupt();
+        let _queued = self.send(DocumentCommand::SetSearchGeneration(generation));
         self.service = None;
         self.state = DocumentState::Suspended;
     }
 
     fn resume_version_for_activation(&self) -> Option<DocumentVersion> {
-        if let Some((candidate, count)) = self.external_candidate {
-            return (count >= 2).then_some(candidate);
+        if self.external_candidate.is_some() {
+            return stable_external_version(self.external_candidate);
         }
         self.resume_expected_version
             .or_else(|| self.info.as_ref().map(|info| info.version))
@@ -6504,6 +5816,9 @@ impl DocumentTab {
 
     fn set_display_mode(&mut self, mode: DisplayMode) {
         if self.view.switch_display_mode(mode) {
+            if mode == DisplayMode::SinglePage {
+                self.continuous_layout = ContinuousLayoutCache::default();
+            }
             // 表示モードごとに ScrollArea の座標系が異なるため、古いモードのアンカーを
             // 安全に再開できない。
             self.view.stop_autoscroll();
@@ -6672,15 +5987,10 @@ impl DocumentTab {
         self.external_resume_in_flight = false;
         self.invalidate_outline_request();
         self.clear_selection();
-        self.search.generation = self.search.generation.wrapping_add(1);
-        self.search.pages.clear();
-        self.search.selected = None;
-        self.search.completed_pages = 0;
-        self.search.truncated = false;
-        self.search.in_progress = false;
+        let generation = self.search.reset(false);
         self.view.clamp_to_page_count(page_count);
         self.page_input = (self.view.current_page + 1).to_string();
-        let _queued = self.send(DocumentCommand::SetSearchGeneration(self.search.generation));
+        let _queued = self.send(DocumentCommand::SetSearchGeneration(generation));
     }
 
     fn prepare_for_external_open(
@@ -6703,9 +6013,8 @@ impl DocumentTab {
             let Some(info) = &self.info else {
                 return;
             };
-            self.highlight_index.started = true;
-            self.highlight_index.revision = Some(info.revision);
-            self.highlight_index.total_pages = info.page_bounds.len();
+            self.highlight_index
+                .initialize(info.revision, info.page_bounds.len());
             if !self.send(DocumentCommand::SetHighlightIndexGeneration(
                 self.highlight_index.generation,
             )) {
@@ -6719,19 +6028,10 @@ impl DocumentTab {
 
     /// xref が変化した可能性があるとき、古いバッチをすべて取り消してインデックスを再構築する。
     fn reset_highlight_index(&mut self, revision: u64, total_pages: usize) {
-        if !self.highlight_index.started {
+        let Some(generation) = self.highlight_index.reset(revision, total_pages) else {
             return;
-        }
-        self.highlight_index.generation = self.highlight_index.generation.wrapping_add(1);
-        self.highlight_index.revision = Some(revision);
-        self.highlight_index.total_pages = total_pages;
-        self.highlight_index.pages.clear();
-        self.highlight_index.in_flight = None;
-        self.highlight_index.refresh_page = None;
-        self.highlight_index.error = None;
-        let _queued = self.send(DocumentCommand::SetHighlightIndexGeneration(
-            self.highlight_index.generation,
-        ));
+        };
+        let _queued = self.send(DocumentCommand::SetHighlightIndexGeneration(generation));
         self.queue_next_highlight_index_batch();
     }
 
@@ -6742,35 +6042,21 @@ impl DocumentTab {
         revision: u64,
         total_pages: usize,
     ) {
-        if !self.highlight_index.started {
+        let Some(generation) = self
+            .highlight_index
+            .refresh(page_index, revision, total_pages)
+        else {
             return;
-        }
-        self.highlight_index.generation = self.highlight_index.generation.wrapping_add(1);
-        self.highlight_index.revision = Some(revision);
-        self.highlight_index.total_pages = total_pages;
-        self.highlight_index
-            .pages
-            .retain(|indexed_page, _| *indexed_page < total_pages);
-        self.highlight_index.pages.remove(&page_index);
-        self.highlight_index.in_flight = None;
-        self.highlight_index.refresh_page = (page_index < total_pages).then_some(page_index);
-        self.highlight_index.error = None;
-        let _queued = self.send(DocumentCommand::SetHighlightIndexGeneration(
-            self.highlight_index.generation,
-        ));
+        };
+        let _queued = self.send(DocumentCommand::SetHighlightIndexGeneration(generation));
         self.queue_next_highlight_index_batch();
     }
 
     fn cancel_highlight_index_work(&mut self) {
-        self.highlight_index.refresh_page = None;
-        if !self.highlight_index.started {
+        let Some(generation) = self.highlight_index.cancel() else {
             return;
-        }
-        self.highlight_index.generation = self.highlight_index.generation.wrapping_add(1);
-        self.highlight_index.in_flight = None;
-        let _queued = self.send(DocumentCommand::SetHighlightIndexGeneration(
-            self.highlight_index.generation,
-        ));
+        };
+        let _queued = self.send(DocumentCommand::SetHighlightIndexGeneration(generation));
     }
 
     fn reconnect_highlight_index(&mut self) {
@@ -7205,17 +6491,6 @@ fn document_save_blocks_close(save_in_flight: bool) -> bool {
     save_in_flight
 }
 
-/// `dirty` な Highlight イベントが、すでにキューされた Save の完了に先行することがある。
-fn state_after_document_info(current: DocumentState, dirty: bool) -> DocumentState {
-    if dirty && current == DocumentState::Saving {
-        DocumentState::Saving
-    } else if dirty {
-        DocumentState::ReadyDirty
-    } else {
-        DocumentState::ReadyClean
-    }
-}
-
 /// 同一フォルダだけを走査し、元の file identity と一致する候補を名前変更として扱う。
 /// 元パスへ新しい PDF が作られた場合は identity が異なるため、この経路で誤認しない。
 fn find_same_folder_rename(path: &Path, expected: DocumentVersion) -> Option<PathBuf> {
@@ -7230,11 +6505,6 @@ fn find_same_folder_rename(path: &Path, expected: DocumentVersion) -> Option<Pat
                 && version.identity_secondary == expected.identity_secondary)
                 .then_some(candidate)
         })
-}
-
-fn same_file_identity(left: DocumentVersion, right: DocumentVersion) -> bool {
-    left.identity_primary == right.identity_primary
-        && left.identity_secondary == right.identity_secondary
 }
 
 fn optional_document_version(path: &Path) -> std::result::Result<Option<DocumentVersion>, String> {
@@ -7260,70 +6530,6 @@ fn canonical_save_as_destination(path: &Path) -> std::result::Result<PathBuf, St
     Ok(std::fs::canonicalize(parent)
         .map_err(|error| error.to_string())?
         .join(file_name))
-}
-
-fn external_reload_is_ready(
-    candidate: Option<(DocumentVersion, u8)>,
-    failed: Option<DocumentVersion>,
-    reload_in_flight: bool,
-) -> bool {
-    matches!(candidate, Some((version, count)) if count >= 2 && failed != Some(version))
-        && !reload_in_flight
-}
-
-fn next_external_candidate(
-    previous: Option<(DocumentVersion, u8)>,
-    current: DocumentVersion,
-) -> (DocumentVersion, u8) {
-    let count = match previous {
-        Some((candidate, count)) if candidate == current => count.saturating_add(1),
-        _ => 1,
-    };
-    (current, count)
-}
-
-fn external_poll_action(input: ExternalPollInput) -> ExternalPollAction {
-    if input.current == Some(input.expected) {
-        return ExternalPollAction::Synchronized;
-    }
-
-    let Some(current) = input.current else {
-        return ExternalPollAction::ScanRename;
-    };
-    if !same_file_identity(current, input.expected) {
-        return ExternalPollAction::ScanRename;
-    }
-
-    external_change_action(input)
-}
-
-fn external_replacement_action(input: ExternalPollInput) -> Option<ExternalPollAction> {
-    let current = input.current?;
-    if current == input.expected || same_file_identity(current, input.expected) {
-        return None;
-    }
-    Some(external_change_action(input))
-}
-
-fn external_change_action(input: ExternalPollInput) -> ExternalPollAction {
-    let current = input
-        .current
-        .expect("external change actions require an observed file version");
-    let candidate = next_external_candidate(input.previous_candidate, current);
-    if !external_reload_is_ready(
-        Some(candidate),
-        input.failed_version,
-        input.reload_in_flight,
-    ) {
-        return ExternalPollAction::Wait(candidate);
-    }
-    if input.suspended {
-        return ExternalPollAction::Resume(candidate);
-    }
-    if input.has_unsaved_changes || input.editor_dirty || input.conflict_pending {
-        return ExternalPollAction::Conflict(candidate);
-    }
-    ExternalPollAction::Reload(candidate)
 }
 
 fn text_snapshot_result_is_current(
@@ -7377,41 +6583,6 @@ fn mark_thumbnail_failed(
     // ワーカーコマンドが有効なのでそのまま保持する。
     pending.remove(&key);
     failed.insert(key);
-}
-
-/// 表示中の文書状態に属しているラスターだけを受け入れる。
-///
-/// ワーカーは進行中の MuPDF 描画をキャンセルできないため、結果が GPU テクスチャを
-/// 割り当てる前に 4 つの同一性要素をすべて確認する。
-fn tile_result_is_current(
-    is_visible: bool,
-    key: TileCacheKey,
-    result_generation: u64,
-    current_generation: u64,
-    current_revision: Option<u64>,
-    wanted_tiles: &HashSet<TileCacheKey>,
-) -> bool {
-    is_visible
-        && result_generation == current_generation
-        && current_revision == Some(key.revision)
-        && wanted_tiles.contains(&key)
-}
-
-/// 検証済み RGBA ピクセルを egui にコピーし、ワーカー転送用の割り当てを解放する。
-fn take_rgba_image(pixels_rgba: &mut Vec<u8>, size: [usize; 2]) -> egui::ColorImage {
-    // `Vec::clear` では GPU/サムネイルキャッシュ予算全体まで CPU 上に保持し続ける。
-    // 割り当てを移動して取り出し、egui のコピー後に破棄できるようにする。
-    let transferred_pixels = std::mem::take(pixels_rgba);
-    egui::ColorImage::from_rgba_unmultiplied(size, &transferred_pixels)
-}
-
-/// 1 始まりのユーザーページ番号を既存の 0 始まりページインデックスへ変換する。
-fn page_index_from_input(input: &str, page_count: usize) -> Option<usize> {
-    let page_number = input.trim().parse::<usize>().ok()?;
-    if page_number > page_count {
-        return None;
-    }
-    page_number.checked_sub(1)
 }
 
 fn page_number_input_columns(page_count: usize) -> usize {

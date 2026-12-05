@@ -42,6 +42,7 @@ impl PrototypeApp {
             {
                 match event {
                     Ok(DocumentEvent::Opened(info)) => {
+                        self.documents[index].continuous_layout = ContinuousLayoutCache::default();
                         let external_resume = self.documents[index].external_resume_in_flight;
                         let highlight_index_needs_reset =
                             self.documents[index].highlight_index.started
@@ -156,6 +157,7 @@ impl PrototypeApp {
                             // 残さない。DocumentChanged は完全検証済み版の通知である。
                             tab.error = None;
                             tab.prepare_for_external_reload(page_count);
+                            tab.continuous_layout = ContinuousLayoutCache::default();
                         }
                         tab.pending_rebind_path = None;
                         if !external_reload && !info.dirty {

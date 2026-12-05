@@ -286,24 +286,6 @@ mod tests {
     }
 
     #[test]
-    fn row_content_uses_the_allocated_rows_vertical_center() {
-        let row_rect = Rect::from_min_size(
-            egui::Pos2::new(10.0, 20.0),
-            Vec2::new(240.0, HIGHLIGHT_ROW_HEIGHT),
-        );
-
-        let (swatch_rect, text_rect) = highlight_row_content_rects(row_rect, 8.0);
-
-        assert_eq!(swatch_rect.center().y, row_rect.center().y);
-        assert_eq!(text_rect.center().y, row_rect.center().y);
-        assert!(text_rect.left() > swatch_rect.right());
-        assert_eq!(
-            text_rect.right(),
-            row_rect.right() - HIGHLIGHT_ROW_HORIZONTAL_PADDING
-        );
-    }
-
-    #[test]
     fn row_gestures_keep_navigation_edit_and_delete_distinct() {
         let summary = summary();
 

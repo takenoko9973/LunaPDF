@@ -38,3 +38,21 @@ pub(crate) fn line_scroll_speed(percent: u16) -> f32 {
     };
     calculate_line_scroll_speed(lines, percent)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_wheel_calculation_uses_sumatra_base_and_safe_line_fallback() {
+        assert_eq!(calculate_line_scroll_speed(3, 100), 48.0);
+        assert_eq!(calculate_line_scroll_speed(3, 50), 24.0);
+        assert_eq!(calculate_line_scroll_speed(5, 100), 80.0);
+        assert_eq!(calculate_line_scroll_speed(1, 200), 32.0);
+        assert_eq!(calculate_line_scroll_speed(3, 25), 12.0);
+        assert_eq!(calculate_line_scroll_speed(3, 300), 144.0);
+        assert_eq!(effective_wheel_lines(0), DEFAULT_WHEEL_SCROLL_LINES);
+        assert_eq!(effective_wheel_lines(u32::MAX), DEFAULT_WHEEL_SCROLL_LINES);
+        assert_eq!(effective_wheel_lines(1), 1);
+    }
+}

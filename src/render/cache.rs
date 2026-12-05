@@ -1,10 +1,13 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::hash::Hash;
 
 #[derive(Debug)]
-struct Entry<V> {
+struct Entry<K, V> {
+    key: K,
     value: V,
     weight: usize,
+    older: Option<usize>,
+    newer: Option<usize>,
 }
 
 /// 重み付き値を1つ挿入したときの変更内容を表す。
@@ -28,8 +31,11 @@ where
 {
     budget: usize,
     current_bytes: usize,
-    entries: HashMap<K, Entry<V>>,
-    order: VecDeque<K>,
+    indices: HashMap<K, usize>,
+    entries: Vec<Option<Entry<K, V>>>,
+    free_indices: Vec<usize>,
+    oldest: Option<usize>,
+    newest: Option<usize>,
 }
 
 impl<K, V> WeightedLruCache<K, V>
@@ -41,8 +47,11 @@ where
         Self {
             budget,
             current_bytes: 0,
-            entries: HashMap::new(),
-            order: VecDeque::new(),
+            indices: HashMap::new(),
+            entries: Vec::new(),
+            free_indices: Vec::new(),
+            oldest: None,
+            newest: None,
         }
     }
 
@@ -63,13 +72,13 @@ where
     /// 保持中のエントリ数を返す。
     #[cfg(debug_assertions)]
     pub(crate) fn len(&self) -> usize {
-        self.entries.len()
+        self.indices.len()
     }
 
     /// キャッシュに保持中のエントリがないかどうかを返す。
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.indices.is_empty()
     }
 
     /// バイト重み付きで値を挿入し、置換と追い出しを報告する。
@@ -91,74 +100,153 @@ where
             return outcome;
         }
 
-        while self
-            .current_bytes
-            .checked_add(weight)
-            .is_none_or(|total| total > self.budget)
-        {
-            let Some(oldest_key) = self.order.pop_front() else {
-                break;
-            };
-            // 順序とマップは一緒に維持されるため、このキーは存在する。
-            // 将来の変更で不変条件が破られた場合にもパニックしないよう分岐を明示する。
-            if let Some(entry) = self.entries.remove(&oldest_key) {
-                self.current_bytes -= entry.weight;
-                outcome.evicted.push((oldest_key, entry.value));
-            }
+        while self.current_bytes > self.budget - weight {
+            let index = self.oldest.expect("positive byte count requires an entry");
+            let entry = self.take_entry(index);
+            self.indices.remove(&entry.key);
+            outcome.evicted.push((entry.key, entry.value));
         }
 
-        // 上のループにより加算後も予算内に収まることが確定する。
-        // 挿入前のchecked算術はusizeのオーバーフローも処理する。
-        self.current_bytes = self
-            .current_bytes
-            .checked_add(weight)
-            .expect("cache byte count must fit within its budget");
-        self.entries.insert(key.clone(), Entry { value, weight });
-        self.order.push_back(key);
+        let index = self.free_indices.pop().unwrap_or(self.entries.len());
+        self.indices.insert(key.clone(), index);
+        let entry = Some(Entry {
+            key,
+            value,
+            weight,
+            older: None,
+            newer: None,
+        });
+        if index == self.entries.len() {
+            self.entries.push(entry);
+        } else {
+            self.entries[index] = entry;
+        }
+        self.append_newest(index);
+        self.current_bytes += weight;
         outcome.inserted = true;
         outcome
     }
 
     /// 保持中の値を返し、そのキーを最も最近使われたものとして記録する。
     pub(crate) fn get(&mut self, key: &K) -> Option<&V> {
-        if !self.touch(key) {
-            return None;
-        }
-        self.entries.get(key).map(|entry| &entry.value)
+        let index = *self.indices.get(key)?;
+        self.promote(index);
+        Some(&self.entry(index).value)
     }
 
-    /// 保持中のキーを最も最近使われたものとして記録し、存在するかどうかを報告する。
+    /// 保持中のキーを最も最近使われたものとして記録し、存在するかを返す。
     pub(crate) fn touch(&mut self, key: &K) -> bool {
-        let Some(position) = self.order.iter().position(|candidate| candidate == key) else {
+        let Some(&index) = self.indices.get(key) else {
             return false;
         };
-        let touched_key = self
-            .order
-            .remove(position)
-            .expect("position came from the order iterator");
-        self.order.push_back(touched_key);
+        self.promote(index);
         true
     }
 
-    /// キーを削除し、保持されていればその値とバイト重みを返す。
+    /// 保持中のキーを削除し、その値とバイト重みを返す。
     pub(crate) fn remove(&mut self, key: &K) -> Option<(V, usize)> {
         self.remove_entry(key)
             .map(|(_, entry)| (entry.value, entry.weight))
     }
 
-    fn remove_entry(&mut self, key: &K) -> Option<(K, Entry<V>)> {
-        let removed = self.entries.remove_entry(key)?;
-        self.current_bytes -= removed.1.weight;
-        if let Some(position) = self.order.iter().position(|candidate| candidate == key) {
-            self.order.remove(position);
+    fn remove_entry(&mut self, key: &K) -> Option<(K, Entry<K, V>)> {
+        let (key, index) = self.indices.remove_entry(key)?;
+        Some((key, self.take_entry(index)))
+    }
+
+    fn take_entry(&mut self, index: usize) -> Entry<K, V> {
+        self.unlink(index);
+        let entry = self.entries[index].take().expect("occupied cache slot");
+        self.current_bytes -= entry.weight;
+        self.free_indices.push(index);
+        entry
+    }
+
+    fn entry(&self, index: usize) -> &Entry<K, V> {
+        self.entries[index].as_ref().expect("occupied cache slot")
+    }
+
+    fn entry_mut(&mut self, index: usize) -> &mut Entry<K, V> {
+        self.entries[index].as_mut().expect("occupied cache slot")
+    }
+
+    fn promote(&mut self, index: usize) {
+        if self.newest != Some(index) {
+            self.unlink(index);
+            self.append_newest(index);
         }
-        Some(removed)
+    }
+
+    fn unlink(&mut self, index: usize) {
+        let entry = self.entry(index);
+        let (older, newer) = (entry.older, entry.newer);
+        if let Some(older) = older {
+            self.entry_mut(older).newer = newer;
+        } else {
+            self.oldest = newer;
+        }
+        if let Some(newer) = newer {
+            self.entry_mut(newer).older = older;
+        } else {
+            self.newest = older;
+        }
+    }
+
+    fn append_newest(&mut self, index: usize) {
+        let older = self.newest;
+        let entry = self.entry_mut(index);
+        entry.older = older;
+        entry.newer = None;
+        if let Some(older) = older {
+            self.entry_mut(older).newer = Some(index);
+        } else {
+            self.oldest = Some(index);
+        }
+        self.newest = Some(index);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_middle_and_newest_preserves_eviction_order_after_slot_reuse() {
+        let mut cache = WeightedLruCache::new(4);
+        for key in 1..=4 {
+            cache.insert(key, key, 1);
+        }
+        assert_eq!(cache.remove(&2), Some((2, 1)));
+        assert_eq!(cache.remove(&4), Some((4, 1)));
+        assert_eq!(cache.get(&2), None);
+        assert!(cache.touch(&1));
+        assert!(cache.touch(&1));
+        cache.insert(5, 5, 1);
+        cache.insert(6, 6, 1);
+
+        assert_eq!(cache.insert(7, 7, 3).evicted, [(3, 3), (1, 1), (5, 5)]);
+        assert_eq!(cache.remove(&6), Some((6, 1)));
+        assert_eq!(cache.remove(&7), Some((7, 3)));
+        assert!(cache.is_empty());
+        cache.insert(8, 8, 4);
+        assert_eq!(cache.get(&8), Some(&8));
+    }
+
+    #[test]
+    fn oversized_replacement_removes_only_the_previous_value() {
+        let mut cache = WeightedLruCache::new(3);
+        cache.insert("a", 1, 1);
+        cache.insert("b", 2, 2);
+
+        let outcome = cache.insert("a", 3, 4);
+
+        assert!(!outcome.inserted);
+        assert_eq!(outcome.replaced, Some(("a", 1)));
+        assert!(outcome.evicted.is_empty());
+        assert_eq!(cache.get(&"a"), None);
+        assert_eq!(cache.get(&"b"), Some(&2));
+        assert_eq!(cache.current_bytes(), 2);
+    }
 
     #[test]
     fn insertion_evicts_oldest_entries_to_stay_under_byte_budget() {

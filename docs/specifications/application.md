@@ -32,7 +32,7 @@ Windows インストーラーは PDF の「プログラムから開く」候補�
 
 タブの閉じる操作では必要に応じて未保存編集の確認を行う。利用者が閉じたタブは直近に閉じたものから復元でき、保存済みの表示位置も引き継ぐ。
 
-確認箇所：[src/domain/tabs.rs](../../src/domain/tabs.rs) の create_split、reorder_single、reorder_split、[src/app/workspace.rs](../../src/app/workspace.rs) の split_rects、[src/app.rs](../../src/app.rs) の tab_bar、close_tab、restore_closed_tab。
+確認箇所：[src/domain/tabs.rs](../../src/domain/tabs.rs) の create_split、reorder_single、reorder_split、[src/ui/workspace.rs](../../src/ui/workspace.rs) の split_rects、[src/ui/tabs.rs](../../src/ui/tabs.rs) の show_tab_bar、paint_tab_drag_preview、[src/app.rs](../../src/app.rs) の tab_bar、close_tab、restore_closed_tab。
 
 既存テスト宣言：[src/app/tests.rs](../../src/app/tests.rs) の split_keeps_both_selected_documents_visible_while_focus_changes、ctrl_tab_treats_a_split_set_as_one_display_entry、closed_tabs_reopen_in_lifo_order_with_saved_view_and_shortcut、startup_restores_shared_order_split_focus_direction_and_ratio。
 
@@ -50,7 +50,7 @@ Windows インストーラーは PDF の「プログラムから開く」候補�
 
 確認箇所：[src/app/navigation.rs](../../src/app/navigation.rs) の DisplayMode、ZoomMode、ViewState、ViewState::with_defaults、ArrowNavigationState、single_page_wheel_steps、[src/app.rs](../../src/app.rs) の handle_shortcuts、handle_arrow_navigation、move_page、update_fit_zoom、continuous_view、single_page_view、active_text_input_id、set_default_display_mode、set_default_zoom_mode、DocumentTab::new_with_defaults。
 
-既存テスト宣言：[src/app/tests.rs](../../src/app/tests.rs) の page_input_accepts_only_one_based_in_range_numbers、display_mode_roundtrip_preserves_page_and_normalized_position、fit_page_zoom_recalculates_after_window_resize、single_page_view_line_wheel_navigates_pages_and_respects_boundaries、single_page_wheel_ignores_control_horizontal_and_outside_input、single_page_wheel_does_not_cross_document_boundaries、display_defaults_apply_to_each_new_document_without_changing_existing_tabs、restored_and_reopened_documents_use_saved_views_over_display_defaults。
+既存テスト宣言：[src/app/navigation.rs](../../src/app/navigation.rs) の page_input_accepts_only_one_based_in_range_numbers、display_mode_roundtrip_preserves_page_and_normalized_position、single_page_wheel_ignores_control_horizontal_and_outside_input、single_page_wheel_does_not_cross_document_boundaries、[src/app/tests.rs](../../src/app/tests.rs) の fit_page_zoom_recalculates_after_window_resize、single_page_view_line_wheel_navigates_pages_and_respects_boundaries、display_defaults_apply_to_each_new_document_without_changing_existing_tabs、restored_and_reopened_documents_use_saved_views_over_display_defaults。
 
 ## 5. マウス操作、パン、自動スクロール
 
@@ -58,13 +58,13 @@ Windows インストーラーは PDF の「プログラムから開く」候補�
 
 通常のホイールは PDF ビューをスクロールする。設定から行単位ホイールの速度を変えられ、Ctrl を伴うホイールのズーム量はこの速度設定の影響を受けない。タッチパッドのピンチ操作もズーム入力として扱う。
 
-PDF の空白部分またはページ外の背景を左ドラッグすると、縦横両方向に表示位置をパンできる。リンクの領域外で文字からドラッグを始めると、テキスト選択が優先される。連続表示ではビュー上の中クリックで自動スクロールを開始し、ポインターの位置を動かして方向と速度を変える。別のマウスボタン、Escape、ウィンドウのフォーカス喪失で停止する。単ページ表示では自動スクロールを開始しない。
+PDF の空白部分またはページ外の背景を左ドラッグすると、縦横両方向に表示位置をパンできる。リンクの領域外で文字からドラッグを始めると、テキスト選択が優先される。連続表示ではビュー上の中クリックで自動スクロールを開始し、ポインターの位置を動かして方向と速度を変える。起点の近くや表示範囲の端で移動できない間は、マーカーを表示したまま自動スクロールによる再描画を止める。別のマウスボタン、Escape、ウィンドウのフォーカス喪失で停止する。単ページ表示では自動スクロールを開始しない。
 
 ホイール速度設定は「設定」メニューから変更でき、初期値 100%、範囲 25% から 300%（既定値に戻す操作を含む）で、変更はセッションとは別の設定ファイルへ保存する。
 
 確認箇所：[src/app/navigation.rs](../../src/app/navigation.rs) の update_autoscroll、autoscroll_velocity、[src/ui/viewport.rs](../../src/ui/viewport.rs) の PageViewport、[src/app.rs](../../src/app.rs) の set_wheel_scroll_speed、continuous_view、single_page_view、[src/domain/settings.rs](../../src/domain/settings.rs) の AppSettings。
 
-既存テスト宣言：[src/app/tests.rs](../../src/app/tests.rs) の single_page_wheel_ignores_control_horizontal_and_outside_input、autoscroll_is_active_only_between_start_and_stop_clicks、focus_loss_stops_active_autoscroll、wheel_settings_store_defaults_round_trips_and_stays_separate_from_session、wheel_speed_changes_normal_line_scroll_without_changing_point_input、[src/ui/viewport.rs](../../src/ui/viewport.rs) の gray_background_click_clears_and_drag_pans_in_two_axes。
+既存テスト宣言：[src/app/navigation.rs](../../src/app/navigation.rs) の single_page_wheel_ignores_control_horizontal_and_outside_input、autoscroll_is_active_only_between_start_and_stop_clicks、focus_loss_stops_active_autoscroll、[src/persistence/settings_store.rs](../../src/persistence/settings_store.rs) の wheel_settings_store_defaults_round_trips_and_stays_separate_from_session、[src/app/tests.rs](../../src/app/tests.rs) の wheel_speed_changes_normal_line_scroll_without_changing_point_input、[src/ui/viewport.rs](../../src/ui/viewport.rs) の gray_background_click_clears_and_drag_pans_in_two_axes。
 
 ### PDF 内のリンク
 
@@ -88,7 +88,7 @@ PDF 内のリンクにポインターを合わせると、リンク領域を薄�
 
 検索が未完了の間は語の変更などに応じて検索をやり直す。完了後はホイール、フォーカス移動、再描画だけでは検索をやり直さない。IME の変換中・確定イベントは検索結果への移動として扱わない。古い検索世代または文書リビジョンに属する結果は採用しない。
 
-確認箇所：[src/app/search.rs](../../src/app/search.rs) の SearchState::needs_restart、begin_search、navigate_search、receive_search_page、[src/app.rs](../../src/app.rs) の検索欄描画と Event::Ime 処理。
+確認箇所：[src/domain/search.rs](../../src/domain/search.rs) の SearchState::needs_restart、SearchState::receive_page、next_search_match、search_match_anchor、[src/app/search.rs](../../src/app/search.rs) の begin_search、navigate_search、receive_search_page、[src/app.rs](../../src/app.rs) の検索欄描画と Event::Ime 処理。
 
 既存テスト宣言：[src/app/tests.rs](../../src/app/tests.rs) の search_text_edit_enter_navigates_matches_without_restarting、search_text_edit_enter_ignores_zero_matches_and_ime_confirmation、completed_search_survives_wheel_focus_and_repaint_but_partial_search_restarts、search_clear_control_is_inside_field_and_rejects_late_results。
 
@@ -100,7 +100,7 @@ PDF 上のテキスト範囲を選択してコピーし、選択範囲からハ�
 
 アプリが行ったハイライトの作成・更新・削除は Undo 履歴に記録され、最後の編集から戻せる。PDF 保存では変更を反映し、保存後に開き直して変更を検証する。保存・再読込を経ても編集したハイライトが残ることを確認するコードがある。
 
-確認箇所：[src/domain/selection.rs](../../src/domain/selection.rs) の選択範囲処理、[src/ui/annotation_editor.rs](../../src/ui/annotation_editor.rs) の注釈エディター、[src/app.rs](../../src/app.rs) の copy_selection、create_highlight、undo、annotation_editor_overlay、[src/pdf/mupdf_backend.rs](../../src/pdf/mupdf_backend.rs) の create_highlight、update_annotation、delete_annotation、undo、save。
+確認箇所：[src/domain/selection.rs](../../src/domain/selection.rs) の選択範囲処理、[src/domain/highlight_index.rs](../../src/domain/highlight_index.rs) の next_highlight_index_request、apply_highlight_index_batch、[src/ui/annotation_editor.rs](../../src/ui/annotation_editor.rs) の注釈エディター、[src/app.rs](../../src/app.rs) の copy_selection、create_highlight、undo、annotation_editor_overlay、[src/pdf/mupdf_backend.rs](../../src/pdf/mupdf_backend.rs) の create_highlight、update_annotation、delete_annotation、undo、save。
 
 既存テスト宣言：[src/domain/selection.rs](../../src/domain/selection.rs) の logical_selection_preserves_line_boundaries、[src/pdf/mupdf_backend.rs](../../src/pdf/mupdf_backend.rs) の updates_existing_highlight_and_undo_restores_exact_properties、update_and_delete_survive_save_and_reopen、annotation_flags_limit_only_the_supported_edits。
 
@@ -112,7 +112,7 @@ PDF 上のテキスト範囲を選択してコピーし、選択範囲からハ�
 
 未保存の文書を閉じるときは保存、破棄、キャンセルを選ぶ。保存中・印刷中は処理完了まで終了を待つ。注釈のコメント編集が未確定、または注釈処理中のときは、その状態を確定または破棄するまでタブを閉じられない。ウィンドウ終了では対象文書ごとに未保存編集を処理し、その後に設定とセッションを保存する。設定またはセッションの保存に失敗した場合は、再試行、セッションを保存せず終了、キャンセルを選ぶ。
 
-確認箇所：[src/app.rs](../../src/app.rs) の save、save_conflicted_document_as、close_tab、apply_close_decision、handle_window_close、finalize_session_and_close、[src/pdf/mupdf_backend.rs](../../src/pdf/mupdf_backend.rs) の save、save_as。
+確認箇所：[src/app.rs](../../src/app.rs) の save、save_conflicted_document_as、close_tab、apply_close_decision、handle_window_close、finalize_session_and_close、[src/pdf/mupdf_backend.rs](../../src/pdf/mupdf_backend.rs) の save、save_as、[src/domain/lifecycle.rs](../../src/domain/lifecycle.rs) の external_poll_action、external_replacement_action。
 
 既存テスト宣言：[src/pdf/mupdf_backend.rs](../../src/pdf/mupdf_backend.rs) の externally_replaced_pdf_is_not_overwritten_by_save、save_as_verifies_temp_copy_and_keeps_source_unchanged、[src/app/tests.rs](../../src/app/tests.rs) の saved_as_completion_keeps_edit_copy_and_external_source_reachable、queued_save_blocks_close_until_document_returns_clean、settings_save_failure_does_not_skip_writable_session_save。
 
@@ -128,9 +128,9 @@ Windows のセッションファイルは %APPDATA%\LunaPDF\session.json、Linux
 
 `settings.json` には、ホイールのスクロール速度に加え、新規 PDF の既定表示方式（`default_display_mode`）と既定倍率モード（`default_zoom_mode`）を保存する。ホイール速度だけを記録した既存ファイルも読み込める。設定項目が未指定の場合は、その項目の既定値を使う。
 
-確認箇所：[src/domain/session.rs](../../src/domain/session.rs) の SessionState、SessionLayout、SessionView、[src/persistence/session_store.rs](../../src/persistence/session_store.rs) の SessionStore、config_path_for_current_user、[src/persistence/settings_store.rs](../../src/persistence/settings_store.rs) の SettingsStore、[src/domain/settings.rs](../../src/domain/settings.rs) の AppSettings、DefaultDisplayMode、DefaultZoomMode、[src/app.rs](../../src/app.rs) の menu_bar、set_wheel_scroll_speed、set_default_display_mode、set_default_zoom_mode。
+確認箇所：[src/domain/session.rs](../../src/domain/session.rs) の SessionState、SessionLayout、SessionView、[src/persistence/session_codec.rs](../../src/persistence/session_codec.rs) の decode_session、[src/persistence/session_store.rs](../../src/persistence/session_store.rs) の SessionStore、config_path_for_current_user、[src/persistence/settings_store.rs](../../src/persistence/settings_store.rs) の SettingsStore、[src/domain/settings.rs](../../src/domain/settings.rs) の AppSettings、DefaultDisplayMode、DefaultZoomMode、[src/app.rs](../../src/app.rs) の menu_bar、set_wheel_scroll_speed、set_default_display_mode、set_default_zoom_mode。
 
-既存テスト宣言：[src/domain/settings.rs](../../src/domain/settings.rs) の default_settings_use_continuous_fit_width_and_normal_wheel_speed、settings_round_trip_all_fields、legacy_settings_use_default_view_modes、settings_reject_fixed_default_zoom_and_unknown_fields、[src/app/tests.rs](../../src/app/tests.rs) の startup_restores_shared_order_split_focus_direction_and_ratio、wheel_settings_store_defaults_round_trips_and_stays_separate_from_session、startup_applies_loaded_wheel_speed_and_ui_changes_apply_and_persist_immediately、settings_updates_persist_immediately_without_overwriting_other_values。
+既存テスト宣言：[src/domain/settings.rs](../../src/domain/settings.rs) の default_settings_use_continuous_fit_width_and_normal_wheel_speed、settings_round_trip_all_fields、legacy_settings_use_default_view_modes、settings_reject_fixed_default_zoom_and_unknown_fields、[src/app/tests.rs](../../src/app/tests.rs) の startup_restores_shared_order_split_focus_direction_and_ratio、startup_applies_loaded_wheel_speed_and_ui_changes_apply_and_persist_immediately、settings_updates_persist_immediately_without_overwriting_other_values、[src/persistence/settings_store.rs](../../src/persistence/settings_store.rs) の wheel_settings_store_defaults_round_trips_and_stays_separate_from_session。
 
 ## 10. 印刷、エラー、バージョン表示
 

@@ -1,7 +1,12 @@
 use std::io;
+use std::path::{Path, PathBuf};
 
 #[cfg(any(windows, test))]
 pub(crate) mod windows;
+
+pub(crate) fn canonical_document_path(path: &Path) -> io::Result<PathBuf> {
+    std::fs::canonicalize(path)
+}
 
 pub(crate) fn external_http_url(uri: &str) -> Option<&str> {
     let url = uri.trim();

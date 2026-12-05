@@ -112,6 +112,7 @@ pub(crate) enum TabEntry {
 }
 
 impl TabEntry {
+    #[cfg(test)]
     pub(crate) fn tab_ids(&self) -> Vec<TabId> {
         match self {
             Self::Single(tab_id) => vec![*tab_id],
@@ -190,13 +191,12 @@ impl TabState {
         }
     }
 
-    /// 既存PDFのパスを正規化し、そのタブを開くか選択する。
-    pub(crate) fn open(&mut self, path: impl AsRef<Path>) -> io::Result<OpenTabResult> {
-        let canonical_path = std::fs::canonicalize(path)?;
+    /// 正規化済みの PDF パスで、新しいタブを開くか既存タブを選択する。
+    pub(crate) fn open(&mut self, canonical_path: PathBuf) -> OpenTabResult {
         if let Some(index) = self.tabs.iter().position(|tab| tab.path == canonical_path) {
             let tab_id = self.tabs[index].id;
             self.select_tab(tab_id);
-            return Ok(OpenTabResult::SelectedExisting(index));
+            return OpenTabResult::SelectedExisting(index);
         }
 
         let id = TabId(self.next_tab_id);
@@ -211,14 +211,7 @@ impl TabState {
             .map_or(self.entries.len(), |index| index + 1);
         self.entries.insert(insertion, TabEntry::Single(id));
         self.active = Some(id);
-        Ok(OpenTabResult::Opened(self.tabs.len() - 1))
-    }
-
-    /// 同じファイルを追跡していることが確認できた後だけ、タブの表示・保存用パスを更新する。
-    /// TabId と分割構成はパスではなくレジストリ順に結び付くため、ここで再作成してはならない。
-    pub(crate) fn rebind_path(&mut self, index: usize, path: impl AsRef<Path>) -> io::Result<()> {
-        let canonical_path = std::fs::canonicalize(path)?;
-        self.replace_path(index, canonical_path)
+        OpenTabResult::Opened(self.tabs.len() - 1)
     }
 
     /// ファイルシステム上で消えた旧パスにも戻せるよう、予約済みのタブ経路を置換する。
@@ -664,12 +657,14 @@ mod tests {
     use super::*;
     use std::fs::File;
 
+    use crate::platform::canonical_document_path;
+
     fn open_files(state: &mut TabState, count: usize) -> (tempfile::TempDir, Vec<TabId>) {
         let directory = tempfile::tempdir().unwrap();
         for index in 0..count {
             let path = directory.path().join(format!("{index}.pdf"));
             File::create(&path).unwrap();
-            state.open(path).unwrap();
+            state.open(canonical_document_path(&path).unwrap());
         }
         let ids = state.tabs().iter().map(Tab::id).collect();
         (directory, ids)
@@ -683,7 +678,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("next.pdf");
         File::create(&path).unwrap();
-        state.open(path).unwrap();
+        state.open(canonical_document_path(&path).unwrap());
         assert_eq!(state.display_tab_ids()[0], ids[0]);
         assert_eq!(
             state.active_tab_id(),
@@ -698,13 +693,16 @@ mod tests {
         let renamed = directory.path().join("renamed.pdf");
         std::fs::rename(directory.path().join("0.pdf"), &renamed).unwrap();
 
-        state.rebind_path(0, &renamed).unwrap();
+        state
+            .replace_path(0, canonical_document_path(&renamed).unwrap())
+            .unwrap();
         assert_eq!(state.tabs()[0].id(), ids[0]);
         assert_eq!(
             state.tabs()[0].path(),
             std::fs::canonicalize(&renamed).unwrap()
         );
-        let error = state.rebind_path(0, directory.path().join("1.pdf"));
+        let existing = canonical_document_path(&directory.path().join("1.pdf")).unwrap();
+        let error = state.replace_path(0, existing);
         assert_eq!(error.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
     }
 

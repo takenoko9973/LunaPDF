@@ -8,6 +8,8 @@ use tempfile::NamedTempFile;
 
 use crate::domain::session::SessionState;
 
+use super::session_codec::decode_session;
+
 const SESSION_FILE_NAME: &str = "session.json";
 
 pub(crate) struct SessionStore {
@@ -45,7 +47,7 @@ impl SessionStore {
         let value: serde_json::Value = serde_json::from_reader(BufReader::new(file))
             .with_context(|| format!("parse session file {}", self.path.display()))?;
         // decodeがschema判別と旧wire移行を一箇所で行うため、storeはJSON値をそのまま委譲する。
-        let state = SessionState::decode(value)
+        let state = decode_session(value)
             .with_context(|| format!("decode session file {}", self.path.display()))?;
         state
             .validate()

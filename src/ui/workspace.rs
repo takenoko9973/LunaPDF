@@ -1,8 +1,8 @@
-use eframe::egui::{Pos2, Rect, pos2};
+use eframe::egui::{self, LayerId, Pos2, Rect, pos2};
 
 use crate::domain::tabs::{SplitDirection, SplitPlacement};
 
-pub(super) const PANE_SEPARATOR_WIDTH: f32 = 6.0;
+pub(crate) const PANE_SEPARATOR_WIDTH: f32 = 6.0;
 
 // 最小ウィンドウ幅720 ptで最大360 ptのサイドバーを開いても、左右それぞれに
 // 最小タブとPDF操作面を残せる値にする。
@@ -12,14 +12,14 @@ const MIN_PANE_WIDTH: f32 = 160.0;
 const SPLIT_DROP_EDGE_FRACTION: f32 = 0.30;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct SplitRects {
-    pub(super) panes: [Rect; 2],
-    pub(super) separator: Rect,
-    pub(super) ratio: f32,
+pub(crate) struct SplitRects {
+    pub(crate) panes: [Rect; 2],
+    pub(crate) separator: Rect,
+    pub(crate) ratio: f32,
 }
 
 /// 指定方向の2ペインとセパレーターを、重なりや負の寸法なしで計算する。
-pub(super) fn split_rects(
+pub(crate) fn split_rects(
     rect: Rect,
     requested_ratio: f32,
     direction: SplitDirection,
@@ -76,7 +76,7 @@ pub(super) fn split_rects(
 }
 
 /// ポインターX座標を、表示中タブ矩形の間にある挿入ギャップへ変換する。
-pub(super) fn tab_insertion_index(tab_rects: &[Rect], pointer_x: f32) -> usize {
+pub(crate) fn tab_insertion_index(tab_rects: &[Rect], pointer_x: f32) -> usize {
     tab_rects
         .iter()
         .position(|rect| pointer_x < rect.center().x)
@@ -84,7 +84,7 @@ pub(super) fn tab_insertion_index(tab_rects: &[Rect], pointer_x: f32) -> usize {
 }
 
 /// 単一PDF領域の四辺から最寄りの分割drop先を返し、中央と領域外は取り消す。
-pub(super) fn split_drop_placement(rect: Rect, pointer: Pos2) -> Option<SplitPlacement> {
+pub(crate) fn split_drop_placement(rect: Rect, pointer: Pos2) -> Option<SplitPlacement> {
     if !rect.contains(pointer) {
         return None;
     }
@@ -118,7 +118,7 @@ pub(super) fn split_drop_placement(rect: Rect, pointer: Pos2) -> Option<SplitPla
 }
 
 /// 分割drop候補をPDF内容の一部が見える幅または高さへ限定する。
-pub(super) fn split_drop_highlight(rect: Rect, placement: SplitPlacement) -> Rect {
+pub(crate) fn split_drop_highlight(rect: Rect, placement: SplitPlacement) -> Rect {
     let edge_width = rect.width() * SPLIT_DROP_EDGE_FRACTION;
     let edge_height = rect.height() * SPLIT_DROP_EDGE_FRACTION;
     match placement {
@@ -135,6 +135,14 @@ pub(super) fn split_drop_highlight(rect: Rect, placement: SplitPlacement) -> Rec
             Rect::from_min_max(pos2(rect.left(), rect.bottom() - edge_height), rect.max)
         }
     }
+}
+
+pub(crate) fn foreground_layer_blocks_pane_input(layer: Option<LayerId>) -> bool {
+    layer.is_some_and(|layer| {
+        // MiddleはWindow、Foregroundは注釈editorやpopupが使用する。Tooltipは
+        // 操作対象ではないため、タブdrop先の探索を妨げない。
+        matches!(layer.order, egui::Order::Middle | egui::Order::Foreground)
+    })
 }
 
 #[cfg(test)]

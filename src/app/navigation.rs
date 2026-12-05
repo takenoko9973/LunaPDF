@@ -1,5 +1,6 @@
 use super::*;
 use crate::domain::settings::{DefaultDisplayMode, DefaultZoomMode};
+use eframe::egui::LayerId;
 
 #[derive(Clone, Copy)]
 pub(super) struct NavigationArrow {
@@ -353,7 +354,7 @@ pub(super) fn update_autoscroll(
         let anchor = pointer.expect("the start condition requires a pointer position");
         view.autoscroll = Some(AutoscrollState {
             anchor,
-            requested_offset: Some(offsets.current),
+            requested_offset: None,
         });
     }
 
@@ -362,8 +363,11 @@ pub(super) fn update_autoscroll(
         autoscroll_velocity(autoscroll.anchor, position)
     });
     let desired_offset = offsets.current + velocity * dt;
-    autoscroll.requested_offset = Some(clamp_scroll_offset(desired_offset, offsets.maximum));
-    context.request_repaint();
+    let offset = clamp_scroll_offset(desired_offset, offsets.maximum);
+    autoscroll.requested_offset = (offset != offsets.current).then_some(offset);
+    if autoscroll.requested_offset.is_some() {
+        context.request_repaint();
+    }
     Some(AutoscrollFrame {
         anchor: autoscroll.anchor,
     })
@@ -471,6 +475,7 @@ impl ViewState {
         self.autoscroll = None;
     }
 
+    #[cfg(test)]
     pub(super) fn new() -> Self {
         Self::with_defaults(DisplayMode::Continuous, ZoomMode::FitWidth)
     }
@@ -638,5 +643,549 @@ impl ViewState {
         self.autoscroll = None;
         self.pan_requested_offset = None;
         true
+    }
+}
+
+/// 1 始まりのユーザーページ番号を既存の 0 始まりページインデックスへ変換する。
+pub(super) fn page_index_from_input(input: &str, page_count: usize) -> Option<usize> {
+    let page_number = input.trim().parse::<usize>().ok()?;
+    if page_number > page_count {
+        return None;
+    }
+    page_number.checked_sub(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excluded_editor_rect_keeps_pdf_from_owning_the_cursor() {
+        let context = egui::Context::default();
+        let input = egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(50.0, 50.0))],
+            ..Default::default()
+        };
+        let mut editor_owns_cursor = false;
+        let mut distant_rect_does_not = false;
+        let _output = context.run_ui(input, |ui| {
+            editor_owns_cursor = pointer_over_any_rect(
+                ui.ctx(),
+                &[Rect::from_min_size(
+                    Pos2::new(40.0, 40.0),
+                    Vec2::splat(20.0),
+                )],
+            );
+            distant_rect_does_not = !pointer_over_any_rect(
+                ui.ctx(),
+                &[Rect::from_min_size(
+                    Pos2::new(100.0, 100.0),
+                    Vec2::splat(20.0),
+                )],
+            );
+        });
+
+        assert!(editor_owns_cursor);
+        assert!(distant_rect_does_not);
+    }
+
+    #[test]
+    fn display_density_invalidates_only_after_the_recorded_value_changes() {
+        let mut view = ViewState::new();
+
+        assert!(!view.update_render_density(1.0));
+        assert!(!view.update_render_density(1.0));
+        assert!(view.update_render_density(1.25));
+        assert!(!view.update_render_density(1.25));
+    }
+
+    #[test]
+    fn single_page_zoom_keeps_two_dimensional_page_anchor() {
+        let viewport_size = Vec2::new(500.0, 400.0);
+        let page_rect = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(2_000.0, 3_000.0));
+        let content_size = page_rect.size() + Vec2::splat(40.0);
+        let expected_anchor = Vec2::new(0.7, 0.6);
+
+        let offset =
+            single_page_centered_offset(page_rect, expected_anchor, viewport_size, content_size);
+        let restored_anchor =
+            normalized_page_point(page_rect, (offset + viewport_size / 2.0).to_pos2());
+
+        assert!((restored_anchor.x - expected_anchor.x).abs() < f32::EPSILON);
+        assert!((restored_anchor.y - expected_anchor.y).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn discrete_single_page_wheel_uses_one_step_per_raw_event() {
+        let events = vec![
+            wheel_event(
+                MouseWheelUnit::Line,
+                Vec2::new(0.0, -3.0),
+                TouchPhase::Move,
+                false,
+            ),
+            wheel_event(
+                MouseWheelUnit::Page,
+                Vec2::new(0.0, -1.0),
+                TouchPhase::Move,
+                false,
+            ),
+        ];
+        let mut state = SinglePageWheelState::default();
+
+        assert_eq!(
+            single_page_wheel_steps(&events, true, true, true, true, 1.0, &mut state),
+            2
+        );
+    }
+
+    #[test]
+    fn point_wheel_accumulates_once_until_end_idle_or_reversal() {
+        let small = [wheel_event(
+            MouseWheelUnit::Point,
+            Vec2::new(0.0, -12.0),
+            TouchPhase::Move,
+            false,
+        )];
+        let full = [wheel_event(
+            MouseWheelUnit::Point,
+            Vec2::new(0.0, -24.0),
+            TouchPhase::Move,
+            false,
+        )];
+        let end = [wheel_event(
+            MouseWheelUnit::Point,
+            Vec2::ZERO,
+            TouchPhase::End,
+            false,
+        )];
+        let reverse = [wheel_event(
+            MouseWheelUnit::Point,
+            Vec2::new(0.0, 24.0),
+            TouchPhase::Move,
+            false,
+        )];
+        let mut state = SinglePageWheelState::default();
+
+        assert_eq!(
+            single_page_wheel_steps(&small, true, true, true, true, 1.0, &mut state),
+            0
+        );
+        assert_eq!(
+            single_page_wheel_steps(&small, true, true, true, true, 1.01, &mut state),
+            1
+        );
+        assert_eq!(
+            single_page_wheel_steps(&full, true, true, true, true, 1.02, &mut state),
+            0
+        );
+        assert_eq!(
+            single_page_wheel_steps(&end, false, false, false, true, 1.03, &mut state),
+            0
+        );
+        assert_eq!(
+            single_page_wheel_steps(&full, true, true, true, true, 1.04, &mut state),
+            1
+        );
+        assert_eq!(
+            single_page_wheel_steps(&reverse, true, true, true, true, 1.05, &mut state),
+            -1
+        );
+        assert_eq!(
+            single_page_wheel_steps(&full, true, true, true, true, 1.30, &mut state),
+            1
+        );
+    }
+
+    #[test]
+    fn single_page_wheel_ignores_control_horizontal_and_outside_input() {
+        let control = [wheel_event(
+            MouseWheelUnit::Line,
+            Vec2::new(0.0, -1.0),
+            TouchPhase::Move,
+            true,
+        )];
+        let horizontal = [wheel_event(
+            MouseWheelUnit::Line,
+            Vec2::new(2.0, -1.0),
+            TouchPhase::Move,
+            false,
+        )];
+        let vertical = [wheel_event(
+            MouseWheelUnit::Line,
+            Vec2::new(0.0, -1.0),
+            TouchPhase::Move,
+            false,
+        )];
+        let mut state = SinglePageWheelState::default();
+
+        assert_eq!(
+            single_page_wheel_steps(&control, true, true, true, true, 1.0, &mut state),
+            0
+        );
+        assert_eq!(
+            single_page_wheel_steps(&horizontal, true, true, true, true, 1.0, &mut state),
+            0
+        );
+        assert_eq!(
+            single_page_wheel_steps(&vertical, false, true, true, true, 1.0, &mut state),
+            0
+        );
+    }
+
+    #[test]
+    fn enlarged_page_changes_only_after_it_was_already_at_the_edge() {
+        let events = vec![
+            wheel_event(
+                MouseWheelUnit::Line,
+                Vec2::new(0.0, -1.0),
+                TouchPhase::Move,
+                false,
+            ),
+            wheel_event(
+                MouseWheelUnit::Line,
+                Vec2::new(0.0, -1.0),
+                TouchPhase::Move,
+                false,
+            ),
+        ];
+        let mut state = SinglePageWheelState::default();
+
+        assert_eq!(
+            single_page_wheel_steps(&events, true, false, false, false, 1.0, &mut state),
+            0
+        );
+        assert_eq!(
+            single_page_wheel_steps(&events, true, false, true, false, 1.1, &mut state),
+            1
+        );
+    }
+
+    #[test]
+    fn single_page_wheel_does_not_cross_document_boundaries() {
+        assert_eq!(adjacent_page_index(0, 3, -1), None);
+        assert_eq!(adjacent_page_index(0, 3, 1), Some(1));
+        assert_eq!(adjacent_page_index(1, 3, -1), Some(0));
+        assert_eq!(adjacent_page_index(2, 3, 1), None);
+        assert_eq!(adjacent_page_index(0, 0, 1), None);
+    }
+
+    #[test]
+    fn autoscroll_velocity_has_dead_zone_and_speed_ceiling() {
+        let anchor = Pos2::new(100.0, 100.0);
+        assert_eq!(
+            autoscroll_velocity(anchor, Pos2::new(110.0, 100.0)),
+            Vec2::ZERO
+        );
+
+        let moderate = autoscroll_velocity(anchor, Pos2::new(40.0, 100.0));
+        let distant = autoscroll_velocity(anchor, Pos2::new(10_000.0, 100.0));
+        assert!(moderate.x < 0.0);
+        assert!(moderate.length() < distant.length());
+        assert!(distant.x > 0.0);
+        assert_eq!(distant.y, 0.0);
+        assert!(distant.length() <= AUTOSCROLL_MAX_SPEED_POINTS_PER_SECOND + f32::EPSILON);
+    }
+
+    #[test]
+    fn single_page_mode_rejects_and_clears_autoscroll_state() {
+        let mut view = ViewState::new();
+        view.display_mode = DisplayMode::SinglePage;
+        view.autoscroll = Some(AutoscrollState {
+            anchor: Pos2::new(20.0, 30.0),
+            requested_offset: Some(Vec2::new(40.0, 50.0)),
+        });
+
+        let frame = update_autoscroll(
+            &egui::Context::default(),
+            &mut view,
+            Rect::from_min_size(Pos2::ZERO, Vec2::splat(200.0)),
+            &[],
+            LayerId::background(),
+            AutoscrollOffsets {
+                current: Vec2::ZERO,
+                maximum: Vec2::splat(1_000.0),
+            },
+            false,
+        );
+
+        assert!(frame.is_none());
+        assert!(view.autoscroll.is_none());
+    }
+
+    #[test]
+    fn autoscroll_start_is_rejected_during_primary_page_interaction() {
+        let context = egui::Context::default();
+        let mut view = ViewState::new();
+        let pointer = Pos2::new(100.0, 100.0);
+        let events = vec![
+            egui::Event::PointerMoved(pointer),
+            egui::Event::PointerButton {
+                pos: pointer,
+                button: PointerButton::Middle,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: pointer,
+                button: PointerButton::Middle,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+
+        let active = run_autoscroll_frame(&context, &mut view, events, true, true);
+
+        assert!(!active);
+        assert!(view.autoscroll.is_none());
+    }
+
+    #[test]
+    fn autoscroll_is_active_only_between_start_and_stop_clicks() {
+        let context = egui::Context::default();
+        let mut view = ViewState::new();
+        let pointer = Pos2::new(100.0, 100.0);
+        let middle_click = vec![
+            egui::Event::PointerMoved(pointer),
+            egui::Event::PointerButton {
+                pos: pointer,
+                button: PointerButton::Middle,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: pointer,
+                button: PointerButton::Middle,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        assert!(run_autoscroll_frame(
+            &context,
+            &mut view,
+            middle_click,
+            true,
+            false,
+        ));
+        assert!(view.autoscroll.is_some());
+
+        let primary_click = vec![
+            egui::Event::PointerMoved(pointer),
+            egui::Event::PointerButton {
+                pos: pointer,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: pointer,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        assert!(!run_autoscroll_frame(
+            &context,
+            &mut view,
+            primary_click,
+            true,
+            false,
+        ));
+        assert!(view.autoscroll.is_none());
+    }
+
+    #[test]
+    fn autoscroll_queues_an_offset_only_when_it_can_move() {
+        let context = egui::Context::default();
+        let mut view = ViewState::new();
+        let anchor = Pos2::new(100.0, 100.0);
+        view.autoscroll = Some(AutoscrollState {
+            anchor,
+            requested_offset: None,
+        });
+        for (pointer, can_move) in [
+            (anchor, false),
+            (Pos2::new(30.0, 100.0), false),
+            (Pos2::new(170.0, 100.0), true),
+            (anchor, false),
+        ] {
+            assert!(run_autoscroll_frame(
+                &context,
+                &mut view,
+                vec![egui::Event::PointerMoved(pointer)],
+                true,
+                false,
+            ));
+            assert_eq!(
+                view.autoscroll.unwrap().requested_offset.is_some(),
+                can_move
+            );
+        }
+    }
+
+    #[test]
+    fn focus_loss_stops_active_autoscroll() {
+        let context = egui::Context::default();
+        let mut view = ViewState::new();
+        view.autoscroll = Some(AutoscrollState {
+            anchor: Pos2::new(20.0, 30.0),
+            requested_offset: Some(Vec2::new(40.0, 50.0)),
+        });
+
+        let active = run_autoscroll_frame(&context, &mut view, Vec::new(), false, false);
+
+        assert!(!active);
+        assert!(view.autoscroll.is_none());
+    }
+
+    #[test]
+    fn page_input_accepts_only_one_based_in_range_numbers() {
+        assert_eq!(page_index_from_input(" 4 ", 5), Some(3));
+        assert_eq!(page_index_from_input("", 5), None);
+        assert_eq!(page_index_from_input("0", 5), None);
+        assert_eq!(page_index_from_input("-1", 5), None);
+        assert_eq!(page_index_from_input("abc", 5), None);
+        assert_eq!(page_index_from_input("6", 5), None);
+    }
+
+    #[test]
+    fn display_mode_roundtrip_preserves_page_and_normalized_position() {
+        let expected = PageAnchor {
+            page_index: 4,
+            page_x_fraction: 0.7,
+            page_y_fraction: 0.75,
+        };
+        let mut view = ViewState {
+            display_mode: DisplayMode::Continuous,
+            zoom_mode: ZoomMode::Fixed,
+            zoom: 2.0,
+            current_page: 3,
+            scroll_to_page: None,
+            center_anchor: Some(expected),
+            restore_anchor: None,
+            single_center_anchor: None,
+            restore_single_anchor: None,
+            continuous_arrow_position: None,
+            single_wheel: SinglePageWheelState::default(),
+            autoscroll: None,
+            pan_requested_offset: None,
+            render_pixels_per_point_bits: None,
+            generation: 1,
+        };
+        view.autoscroll = Some(AutoscrollState {
+            anchor: Pos2::new(10.0, 20.0),
+            requested_offset: Some(Vec2::new(30.0, 40.0)),
+        });
+        view.pan_requested_offset = Some(Vec2::new(50.0, 60.0));
+
+        assert!(view.switch_display_mode(DisplayMode::SinglePage));
+        assert!(view.autoscroll.is_none());
+        assert!(view.pan_requested_offset.is_none());
+        assert_eq!(view.current_page, expected.page_index);
+        assert_eq!(
+            view.restore_single_anchor,
+            Some(Vec2::new(
+                expected.page_x_fraction,
+                expected.page_y_fraction
+            ))
+        );
+
+        assert!(view.switch_display_mode(DisplayMode::Continuous));
+        assert_eq!(view.restore_anchor, Some(expected));
+    }
+
+    #[test]
+    fn continuous_session_view_restores_anchor_and_clamps_shorter_document() {
+        let saved = SessionView {
+            page_index: 9,
+            page_x: 0.25,
+            page_y: 0.75,
+            display: SessionDisplayMode::Continuous,
+            zoom_mode: SessionZoomMode::Fixed,
+            zoom: 1.5,
+        };
+        let mut view = ViewState::from_session(saved);
+
+        view.clamp_to_page_count(4);
+        let restored = view.to_session();
+
+        assert_eq!(restored.page_index, 3);
+        assert_eq!(restored.page_x, 0.25);
+        assert_eq!(restored.page_y, 0.75);
+        assert_eq!(restored.display, SessionDisplayMode::Continuous);
+        assert_eq!(restored.zoom_mode, SessionZoomMode::Fixed);
+        assert_eq!(restored.zoom, 1.5);
+    }
+
+    #[test]
+    fn single_page_session_view_preserves_fit_mode_and_two_axis_anchor() {
+        let saved = SessionView {
+            page_index: 6,
+            page_x: 0.2,
+            page_y: 0.8,
+            display: SessionDisplayMode::SinglePage,
+            zoom_mode: SessionZoomMode::FitPage,
+            zoom: 0.75,
+        };
+
+        let restored = ViewState::from_session(saved).to_session();
+
+        assert_eq!(restored.page_index, 6);
+        assert_eq!(restored.page_x, 0.2);
+        assert_eq!(restored.page_y, 0.8);
+        assert_eq!(restored.display, SessionDisplayMode::SinglePage);
+        assert_eq!(restored.zoom_mode, SessionZoomMode::FitPage);
+        assert_eq!(restored.zoom, 0.75);
+    }
+
+    fn wheel_event(
+        unit: MouseWheelUnit,
+        delta: Vec2,
+        phase: TouchPhase,
+        control_held: bool,
+    ) -> Event {
+        Event::MouseWheel {
+            unit,
+            delta,
+            phase,
+            modifiers: Modifiers {
+                ctrl: control_held,
+                ..Modifiers::default()
+            },
+        }
+    }
+
+    fn run_autoscroll_frame(
+        context: &egui::Context,
+        view: &mut ViewState,
+        events: Vec<egui::Event>,
+        focused: bool,
+        primary_interaction_in_progress: bool,
+    ) -> bool {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(200.0))),
+            events,
+            focused,
+            ..Default::default()
+        };
+        let mut active = false;
+        let _output = context.run_ui(input, |ui| {
+            let view_rect = ui.max_rect();
+            let _response = ui.allocate_rect(view_rect, Sense::hover());
+            active = update_autoscroll(
+                ui.ctx(),
+                view,
+                view_rect,
+                &[],
+                ui.layer_id(),
+                AutoscrollOffsets {
+                    current: Vec2::ZERO,
+                    maximum: Vec2::splat(1_000.0),
+                },
+                primary_interaction_in_progress,
+            )
+            .is_some();
+        });
+        active
     }
 }

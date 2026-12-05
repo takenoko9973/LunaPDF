@@ -39,7 +39,8 @@ use crate::domain::document::{
 };
 use crate::domain::selection::{
     GlyphSnapshot, PageLink, PageLinkTarget, PagePoint, PageQuad, SelectionSnapshot,
-    TextPageSnapshot, TextSnapshotRequest, selected_display_quads, selected_quads, selected_text,
+    TextPageSnapshot, TextSnapshotRequest, for_each_selection_quad, selected_glyphs,
+    selection_text,
 };
 #[cfg(any(windows, test))]
 use crate::pdf::print_layout::PdfRotation;
@@ -697,13 +698,15 @@ impl MuPdfBackend {
         // ドラッグプレビューは既にポインター位置をスナップショットの字形へ解決している。
         // ここで MuPDF の点選択を再実行すると端点の字形が除外されるため、確定表示、コピー、
         // Highlight は全て同じ範囲から導出する。
-        let selection_quads = selected_quads(&glyphs, start, end);
+        let selected = selected_glyphs(&glyphs, start, end).unwrap_or_default();
+        let mut selection_quads = Vec::new();
+        for_each_selection_quad(selected, |quad| selection_quads.push(quad));
 
         Ok(SelectionSnapshot {
             page_index,
             generation,
-            text: selected_text(&glyphs, start, end),
-            display_quads: selected_display_quads(&glyphs, start, end),
+            text: selection_text(selected),
+            display_quads: selection_quads.clone(),
             quads: selection_quads,
             extraction_time,
         })
@@ -1806,9 +1809,13 @@ fn pixmap_samples_to_rgba(
         .context("RGBA output byte count overflowed")?;
     let mut rgba = Vec::with_capacity(output_capacity);
     for row in samples.chunks(stride).take(height) {
-        for pixel in row[..row_bytes].chunks_exact(component_count) {
-            rgba.extend_from_slice(&pixel[..3]);
-            rgba.push(if component_count == 4 { pixel[3] } else { 255 });
+        let row = &row[..row_bytes];
+        if component_count == 4 {
+            rgba.extend_from_slice(row);
+        } else {
+            for &[red, green, blue] in row.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[red, green, blue, 255]);
+            }
         }
     }
     Ok(rgba)

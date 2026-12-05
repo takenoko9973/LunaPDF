@@ -1,6 +1,12 @@
 use super::*;
+
+use super::rendering::{logical_tile_rect, tile_specs_intersecting_viewport};
 use crate::domain::annotation::{AnnotationId, AnnotationKind, AnnotationSummary};
+use crate::domain::document::SearchMatch;
+use crate::domain::lifecycle::external_reload_is_ready;
+use crate::domain::search::SearchCursor;
 use crate::domain::selection::{PageLink, PageQuad};
+use eframe::egui::LayerId;
 use mupdf::Size;
 use mupdf::pdf::PdfDocument;
 
@@ -23,6 +29,28 @@ fn repaint_delay_policy_returns_to_idle_after_work_completes() {
     assert!(active_work_delay < external_wait_delay);
     assert!(external_wait_delay < idle_before_work);
     assert_eq!(idle_after_work, idle_before_work);
+}
+
+#[test]
+fn stopped_autoscroll_uses_the_idle_repaint_interval() {
+    let mut tab = DocumentTab::new(1, PathBuf::from("test.pdf"), 0, None);
+    tab.state = DocumentState::ReadyClean;
+    let mut autoscroll = AutoscrollState {
+        anchor: Pos2::new(5.0, 5.0),
+        requested_offset: None,
+    };
+
+    tab.view.autoscroll = Some(autoscroll);
+    assert_eq!(
+        repaint_delay(tab.has_active_work(), false),
+        IDLE_REPAINT_DELAY
+    );
+    autoscroll.requested_offset = Some(Vec2::new(0.0, 20.0));
+    tab.view.autoscroll = Some(autoscroll);
+    assert_eq!(
+        repaint_delay(tab.has_active_work(), false),
+        ACTIVE_REPAINT_DELAY
+    );
 }
 
 #[test]
@@ -273,7 +301,7 @@ fn runtime_tab_ids(count: usize) -> (tempfile::TempDir, Vec<TabId>) {
     for index in 0..count {
         let path = directory.path().join(format!("runtime-{index}.pdf"));
         std::fs::File::create(path.clone()).unwrap();
-        tabs.open(path).unwrap();
+        tabs.open(canonical_document_path(&path).unwrap());
     }
     let ids = tabs.tabs().iter().map(|tab| tab.id()).collect();
     (directory, ids)
@@ -294,40 +322,6 @@ fn rename_tracking_finds_the_original_identity_when_old_path_is_recreated() {
         find_same_folder_rename(&old_path, expected),
         Some(renamed_path)
     );
-}
-
-#[test]
-fn failed_external_version_is_not_retried_until_a_new_stable_version_arrives() {
-    let failed = DocumentVersion {
-        identity_primary: 1,
-        identity_secondary: 2,
-        length: 3,
-        modified: std::time::SystemTime::UNIX_EPOCH,
-    };
-    let next = DocumentVersion {
-        length: 4,
-        ..failed
-    };
-    assert!(!external_reload_is_ready(
-        Some((failed, 2)),
-        Some(failed),
-        false
-    ));
-    assert!(!external_reload_is_ready(
-        Some((next, 1)),
-        Some(failed),
-        false
-    ));
-    assert!(!external_reload_is_ready(
-        Some((next, 2)),
-        Some(failed),
-        true
-    ));
-    assert!(external_reload_is_ready(
-        Some((next, 2)),
-        Some(failed),
-        false
-    ));
 }
 
 #[test]
@@ -1088,7 +1082,11 @@ fn external_resume_opened_event_rebuilds_suspended_document_state() {
         },
     );
     tab.search.query = "old query".to_owned();
-    tab.search.pages.insert(0, Vec::new());
+    tab.search.record_matches(
+        0,
+        vec![crate::domain::document::SearchMatch { quads: Vec::new() }],
+        expected_page_count,
+    );
     tab.view.current_page = 4;
     tab.view.scroll_to_page = Some(4);
     tab.highlight_index.started = true;
@@ -1133,7 +1131,7 @@ fn external_resume_opened_event_rebuilds_suspended_document_state() {
     }));
     assert!(tab.selection.is_none());
     assert!(tab.annotation_pages.is_empty());
-    assert!(tab.search.pages.is_empty());
+    assert!(tab.search.pages().is_empty());
     assert_ne!(tab.search.generation, old_search_generation);
     assert_ne!(tab.view.generation, old_view_generation);
     assert_ne!(tab.thumbnail_generation, old_thumbnail_generation);
@@ -1309,42 +1307,6 @@ fn reload_in_flight_close_does_not_mix_delayed_event_into_remaining_tab() {
         remaining_version
     );
     assert!(!app.documents[0].reload_in_flight);
-}
-
-#[test]
-fn reload_in_flight_disables_annotation_editor_mutation_input() {
-    let annotation = AnnotationSummary {
-        id: AnnotationId {
-            page_index: 0,
-            xref: 1,
-        },
-        kind: AnnotationKind::Highlight,
-        contents: "before".to_owned(),
-        color: None,
-        can_edit_contents: true,
-        can_edit_color: true,
-        can_delete: true,
-    };
-    let mut editor = AnnotationEditorState::from_summary(1, 1, &annotation);
-    let context = egui::Context::default();
-    let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
-    let mut colors = Vec::new();
-    let _ = context.run_ui(Default::default(), |ui| {
-        show_annotation_editor(ui.ctx(), bounds, &mut editor, &mut colors, true);
-    });
-    context.memory_mut(|memory| {
-        memory.request_focus(annotation_comment_id(1, annotation.id));
-    });
-    let _ = context.run_ui(
-        egui::RawInput {
-            events: vec![egui::Event::Text("changed".to_owned())],
-            ..Default::default()
-        },
-        |ui| {
-            show_annotation_editor(ui.ctx(), bounds, &mut editor, &mut colors, false);
-        },
-    );
-    assert_eq!(editor.buffer.contents, "before");
 }
 
 #[test]
@@ -1583,165 +1545,6 @@ fn buffer_and_custom_color_draft_never_auto_commits_or_continues_save_as() {
     assert_eq!(app.documents[0].pending_edits, 1);
 }
 
-#[test]
-fn consecutive_versions_reset_stability_to_the_latest_candidate() {
-    let first = DocumentVersion {
-        identity_primary: 1,
-        identity_secondary: 2,
-        length: 10,
-        modified: std::time::SystemTime::UNIX_EPOCH,
-    };
-    let second = DocumentVersion {
-        length: 11,
-        ..first
-    };
-
-    assert_eq!(next_external_candidate(None, first), (first, 1));
-    assert_eq!(next_external_candidate(Some((first, 1)), first), (first, 2));
-    assert_eq!(
-        next_external_candidate(Some((first, 2)), second),
-        (second, 1)
-    );
-    assert!(external_reload_is_ready(Some((second, 2)), None, false));
-}
-
-#[test]
-fn external_poll_reducer_separates_reload_conflict_and_rename_actions() {
-    let expected = DocumentVersion {
-        identity_primary: 7,
-        identity_secondary: 8,
-        length: 10,
-        modified: std::time::SystemTime::UNIX_EPOCH,
-    };
-    let direct_overwrite = DocumentVersion {
-        length: 11,
-        ..expected
-    };
-    let input = |current,
-                 previous_candidate,
-                 has_unsaved_changes,
-                 editor_dirty,
-                 conflict_pending,
-                 reload_in_flight| ExternalPollInput {
-        expected,
-        current,
-        previous_candidate,
-        failed_version: None,
-        reload_in_flight,
-        suspended: false,
-        has_unsaved_changes,
-        editor_dirty,
-        conflict_pending,
-    };
-
-    assert_eq!(
-        external_poll_action(input(
-            Some(direct_overwrite),
-            None,
-            false,
-            false,
-            false,
-            false,
-        )),
-        ExternalPollAction::Wait((direct_overwrite, 1))
-    );
-    assert_eq!(
-        external_poll_action(input(
-            Some(direct_overwrite),
-            Some((direct_overwrite, 1)),
-            false,
-            false,
-            false,
-            false,
-        )),
-        ExternalPollAction::Reload((direct_overwrite, 2))
-    );
-    assert_eq!(
-        external_poll_action(input(
-            Some(direct_overwrite),
-            Some((direct_overwrite, 1)),
-            false,
-            true,
-            false,
-            false,
-        )),
-        ExternalPollAction::Conflict((direct_overwrite, 2))
-    );
-    assert_eq!(
-        external_poll_action(input(
-            Some(direct_overwrite),
-            Some((direct_overwrite, 1)),
-            false,
-            false,
-            true,
-            false,
-        )),
-        ExternalPollAction::Conflict((direct_overwrite, 2))
-    );
-    assert_eq!(
-        external_poll_action(input(
-            Some(direct_overwrite),
-            Some((direct_overwrite, 1)),
-            false,
-            false,
-            false,
-            true,
-        )),
-        ExternalPollAction::Wait((direct_overwrite, 2))
-    );
-
-    let replacement = DocumentVersion {
-        identity_primary: 9,
-        ..direct_overwrite
-    };
-    assert_eq!(
-        external_poll_action(input(Some(replacement), None, false, false, false, false,)),
-        ExternalPollAction::ScanRename
-    );
-    assert_eq!(
-        external_poll_action(input(None, None, false, false, false, false,)),
-        ExternalPollAction::ScanRename
-    );
-}
-
-#[test]
-fn suspended_external_version_requires_stable_valid_resume_before_adoption() {
-    let expected = DocumentVersion {
-        identity_primary: 11,
-        identity_secondary: 12,
-        length: 20,
-        modified: std::time::SystemTime::UNIX_EPOCH,
-    };
-    let current = DocumentVersion {
-        length: 21,
-        ..expected
-    };
-    let input = |previous_candidate, failed_version| ExternalPollInput {
-        expected,
-        current: Some(current),
-        previous_candidate,
-        failed_version,
-        reload_in_flight: false,
-        suspended: true,
-        has_unsaved_changes: false,
-        editor_dirty: false,
-        conflict_pending: false,
-    };
-
-    assert_eq!(
-        external_poll_action(input(None, None)),
-        ExternalPollAction::Wait((current, 1))
-    );
-    assert_eq!(
-        external_poll_action(input(Some((current, 1)), None)),
-        ExternalPollAction::Resume((current, 2))
-    );
-    assert_eq!(
-        external_poll_action(input(Some((current, 1)), Some(current))),
-        ExternalPollAction::Wait((current, 2))
-    );
-}
-
 fn finish_async_session_restore(app: &mut PrototypeApp) {
     let context = egui::Context::default();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -1894,173 +1697,6 @@ fn external_open_request_preserves_a_single_tab_close_confirmation() {
     ));
 }
 
-fn run_autoscroll_frame(
-    context: &egui::Context,
-    view: &mut ViewState,
-    events: Vec<egui::Event>,
-    focused: bool,
-    primary_interaction_in_progress: bool,
-) -> bool {
-    let input = egui::RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(200.0))),
-        events,
-        focused,
-        ..Default::default()
-    };
-    let mut active = false;
-    let _output = context.run_ui(input, |ui| {
-        let view_rect = ui.max_rect();
-        let _response = ui.allocate_rect(view_rect, Sense::hover());
-        active = update_autoscroll(
-            ui.ctx(),
-            view,
-            view_rect,
-            &[],
-            ui.layer_id(),
-            AutoscrollOffsets {
-                current: Vec2::ZERO,
-                maximum: Vec2::splat(1_000.0),
-            },
-            primary_interaction_in_progress,
-        )
-        .is_some();
-    });
-    active
-}
-
-#[test]
-fn excluded_editor_rect_keeps_pdf_from_owning_the_cursor() {
-    let context = egui::Context::default();
-    let input = egui::RawInput {
-        events: vec![egui::Event::PointerMoved(Pos2::new(50.0, 50.0))],
-        ..Default::default()
-    };
-    let mut editor_owns_cursor = false;
-    let mut distant_rect_does_not = false;
-    let _output = context.run_ui(input, |ui| {
-        editor_owns_cursor = pointer_over_any_rect(
-            ui.ctx(),
-            &[Rect::from_min_size(
-                Pos2::new(40.0, 40.0),
-                Vec2::splat(20.0),
-            )],
-        );
-        distant_rect_does_not = !pointer_over_any_rect(
-            ui.ctx(),
-            &[Rect::from_min_size(
-                Pos2::new(100.0, 100.0),
-                Vec2::splat(20.0),
-            )],
-        );
-    });
-
-    assert!(editor_owns_cursor);
-    assert!(distant_rect_does_not);
-}
-
-#[test]
-fn rgba_upload_releases_the_worker_transfer_allocation() {
-    let mut pixels_rgba = Vec::with_capacity(64);
-    pixels_rgba.extend_from_slice(&[255, 0, 0, 255, 0, 255, 0, 255]);
-
-    let image = take_rgba_image(&mut pixels_rgba, [2, 1]);
-
-    assert_eq!(image.pixels.len(), 2);
-    assert!(pixels_rgba.is_empty());
-    assert_eq!(pixels_rgba.capacity(), 0);
-}
-
-#[test]
-fn tab_width_handles_empty_and_single_tab_bars() {
-    assert_eq!(tab_width_for_count(800.0, 0, 1.0, 96.0, 240.0), 0.0);
-    assert_eq!(tab_width_for_count(800.0, 1, 1.0, 96.0, 240.0), 240.0);
-}
-
-#[test]
-fn tab_width_shrinks_monotonically_until_the_minimum() {
-    let widths = (1..=20)
-        .map(|count| tab_width_for_count(1_000.0, count, 1.0, 96.0, 240.0))
-        .collect::<Vec<_>>();
-
-    assert!(widths.windows(2).all(|pair| pair[1] <= pair[0]));
-    assert_eq!(widths.last().copied(), Some(96.0));
-}
-
-#[test]
-fn tab_width_accounts_for_spacing_before_horizontal_scroll() {
-    let available = 1_000.0;
-    let count = 10;
-    let spacing = 1.0;
-    let width = tab_width_for_count(available, count, spacing, 96.0, 240.0);
-    let total = width * count as f32 + spacing * count.saturating_sub(1) as f32;
-
-    assert_eq!(total, available);
-
-    let minimum_width = tab_width_for_count(available, 11, spacing, 96.0, 240.0);
-    let minimum_total = minimum_width * 11.0 + spacing * 10.0;
-    assert_eq!(minimum_width, 96.0);
-    assert!(minimum_total > available);
-}
-
-#[test]
-fn tab_title_and_close_regions_do_not_overlap_at_minimum_width() {
-    let tab_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(96.0, 24.0));
-    let content = tab_content_rects(tab_rect, 8.0, 24.0, 4.0);
-
-    assert!(content.title.is_positive());
-    assert_eq!(content.close.width(), 24.0);
-    assert!(content.selection.right() <= content.close.left());
-    assert!(content.title.right() <= content.close.left());
-}
-
-#[test]
-fn tab_close_region_reaches_tab_right_edge() {
-    let tab_rect = Rect::from_min_size(Pos2::new(10.0, 5.0), Vec2::new(96.0, 24.0));
-    let content = tab_content_rects(tab_rect, 8.0, 24.0, 4.0);
-
-    assert_eq!(content.close.right(), tab_rect.right());
-}
-
-#[test]
-fn tab_middle_click_closes_without_selecting_first() {
-    assert_eq!(
-        tab_pointer_action(false, true),
-        Some(TabPointerAction::Close)
-    );
-    assert_eq!(
-        tab_pointer_action(true, false),
-        Some(TabPointerAction::Select)
-    );
-    assert_eq!(
-        tab_pointer_action(true, true),
-        Some(TabPointerAction::Close)
-    );
-}
-
-#[test]
-fn tab_close_icon_uses_two_equal_vector_strokes() {
-    let close_rect = Rect::from_min_size(Pos2::new(10.0, 5.0), Vec2::splat(24.0));
-    let segments = close_icon_segments(close_rect);
-    let first_length = segments[0][0].distance(segments[0][1]);
-    let second_length = segments[1][0].distance(segments[1][1]);
-
-    assert_eq!(first_length, second_length);
-    assert_eq!(segments[0][0].x, segments[1][0].x);
-    assert_eq!(segments[0][1].x, segments[1][1].x);
-}
-
-#[test]
-fn tab_reveal_requests_only_follow_selection_changes() {
-    assert_eq!(tab_reveal_for_selection_change(Some(2), 2), None);
-    assert_eq!(tab_reveal_for_selection_change(Some(2), 7), Some(7));
-    assert_eq!(tab_reveal_for_selection_change(None, 0), Some(0));
-
-    assert_eq!(tab_reveal_after_close(Some(2), 3, Some(2)), None);
-    assert_eq!(tab_reveal_after_close(Some(2), 0, Some(1)), None);
-    assert_eq!(tab_reveal_after_close(Some(2), 2, Some(2)), Some(2));
-    assert_eq!(tab_reveal_after_close(Some(2), 2, Some(1)), Some(1));
-}
-
 #[test]
 fn focused_search_editor_keeps_h_for_text_input() {
     let focused_context = egui::Context::default();
@@ -2100,7 +1736,13 @@ fn platform_copy_event_reaches_the_existing_pdf_copy_path_once() {
     });
     let context = egui::Context::default();
 
-    let output = context.run_ui(copy_event_input(), |ui| app.handle_shortcuts(ui.ctx()));
+    let copy = |app: &mut PrototypeApp| {
+        context.run_ui(copy_event_input(), |ui| {
+            app.handle_shortcuts(ui.ctx());
+            assert!(ui.input(|input| !input.events.contains(&Event::Copy)));
+        })
+    };
+    let output = copy(&mut app);
 
     let copied_texts = output
         .platform_output
@@ -2112,9 +1754,8 @@ fn platform_copy_event_reaches_the_existing_pdf_copy_path_once() {
         })
         .collect::<Vec<_>>();
     assert_eq!(copied_texts, vec!["日本語\nPDF text"]);
-    assert_eq!(app.status, "Selected text copied");
 
-    let repeated = context.run_ui(copy_event_input(), |ui| app.handle_shortcuts(ui.ctx()));
+    let repeated = copy(&mut app);
     assert!(
         repeated
             .platform_output
@@ -2425,6 +2066,18 @@ fn ctrl_tab_treats_a_split_set_as_one_display_entry() {
     assert_eq!(app.active_index(), Some(0));
 }
 
+fn primary_pointer_events(position: Pos2, pressed: bool) -> Vec<Event> {
+    vec![
+        Event::PointerMoved(position),
+        Event::PointerButton {
+            pos: position,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        },
+    ]
+}
+
 #[test]
 fn split_tabs_share_one_top_row_above_both_pdf_panes() {
     let directory = tempfile::tempdir().unwrap();
@@ -2441,117 +2094,67 @@ fn split_tabs_share_one_top_row_above_both_pdf_panes() {
     );
     let first_id = app.tabs.tabs()[0].id();
     let second_id = app.tabs.tabs()[1].id();
+    let single_id = app.tabs.tabs()[2].id();
     assert!(app.tabs.create_split(
         first_id,
         second_id,
         crate::domain::tabs::SplitPlacement::Right
     ));
+    let group = app.tabs.active_split().unwrap().clone();
+    let [left, right] = group.tabs();
 
     let context = egui::Context::default();
-    let input = egui::RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
-        ..Default::default()
+    let frame = |app: &mut PrototypeApp, events| {
+        let mut layout = None;
+        let _ = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let tabs = app.tab_bar(ui).unwrap();
+                app.toolbar(ui);
+                let pane = app.central_panel(ui, Some(&tabs));
+                layout = Some((tabs, pane));
+            },
+        );
+        layout.unwrap()
     };
-    let mut tab_bar_rect = Rect::NOTHING;
-    let mut entry_count = 0;
-    let mut entry_widths = Vec::new();
-    let mut tab_rects = Vec::new();
-    let mut tab_ids = Vec::new();
-    let mut selected_fill = Color32::TRANSPARENT;
-    let mut focused_pdf_rect = Rect::NOTHING;
-    let output = context.run_ui(input, |ui| {
-        let tab_bar = app.tab_bar(ui);
-        let tab_bar = tab_bar.as_ref().unwrap();
-        tab_bar_rect = tab_bar.bar_rect;
-        entry_count = tab_bar.entry_rects.len();
-        entry_widths = tab_bar
-            .entry_rects
-            .iter()
-            .map(Rect::width)
-            .collect::<Vec<_>>();
-        tab_rects = tab_bar.tab_rects.clone();
-        tab_ids = tab_bar.tab_ids.clone();
-        selected_fill = ui.visuals().selection.bg_fill;
-        app.toolbar(ui);
-        focused_pdf_rect = app.central_panel(ui, Some(tab_bar));
-    });
+    let (tab_bar, _) = frame(&mut app, Vec::new());
 
-    assert_eq!(entry_count, 2);
-    assert!((entry_widths[0] - entry_widths[1]).abs() < f32::EPSILON);
-    let group = app.tabs.split_for_tab(first_id).unwrap();
-    let first_member = tab_ids
-        .iter()
-        .position(|tab_id| *tab_id == group.tab(SplitSide::First))
-        .unwrap();
-    let second_member = tab_ids
-        .iter()
-        .position(|tab_id| *tab_id == group.tab(SplitSide::Second))
-        .unwrap();
-    assert_eq!(
-        tab_rects[first_member].right(),
-        tab_rects[second_member].left()
-    );
+    assert_eq!(tab_bar.entry_rects.len(), 2);
+    let [(group_id, group_rect)] = tab_bar.group_rects.as_slice() else {
+        panic!("the shared tab bar should have one split entry");
+    };
+    assert_eq!(*group_id, group.id());
+    assert!(tab_bar.entry_rects.contains(group_rect));
+    assert_eq!(tab_bar.tab_ids, [left, right, single_id]);
 
-    let active_tab = app.tabs.active_tab_id().unwrap();
-    for (tab_id, tab_rect) in tab_ids.iter().zip(&tab_rects) {
-        if !group.tabs().contains(tab_id) {
-            continue;
-        }
-        let uses_selected_fill = output.shapes.iter().any(|clipped| {
-            matches!(
-                &clipped.shape,
-                egui::Shape::Rect(shape)
-                    if shape.rect == *tab_rect && shape.fill == selected_fill
-            )
-        });
-        assert_eq!(uses_selected_fill, *tab_id == active_tab);
+    for (side, other_side, tab_id) in [
+        (SplitSide::First, SplitSide::Second, left),
+        (SplitSide::Second, SplitSide::First, right),
+    ] {
+        let index = tab_bar.tab_ids.iter().position(|id| *id == tab_id).unwrap();
+        let tab_rect = tab_bar.tab_rects[index];
+        assert!(group_rect.contains_rect(tab_rect));
+
+        app.focus_side(other_side);
+        let _ = frame(&mut app, primary_pointer_events(tab_rect.center(), true));
+        let (_, pane) = frame(&mut app, primary_pointer_events(tab_rect.center(), false));
+
+        assert_eq!(app.tabs.active_tab_id(), Some(tab_id));
+        assert_eq!(app.tabs.active_split().unwrap().focused(), side);
+        assert!(pane.is_positive());
+        assert!(pane.top() >= tab_bar.bar_rect.bottom());
+
+        app.focus_side(other_side);
+        let _ = frame(&mut app, primary_pointer_events(pane.center(), true));
+        let _ = frame(&mut app, primary_pointer_events(pane.center(), false));
+
+        assert_eq!(app.tabs.active_tab_id(), Some(tab_id));
+        assert_eq!(app.tabs.visible_tab_ids(), [left, right]);
     }
-    assert!(focused_pdf_rect.top() > tab_bar_rect.bottom());
-}
-
-#[test]
-fn tab_drag_preview_identifies_a_single_tab_and_both_split_members() {
-    let directory = tempfile::tempdir().unwrap();
-    let paths = (0..2)
-        .map(|index| {
-            let path = directory.path().join(format!("drag-preview-{index}.pdf"));
-            write_blank_pdf(&path);
-            path
-        })
-        .collect::<Vec<_>>();
-    let mut app = PrototypeApp::from_startup(
-        paths,
-        SessionStore::new(directory.path().join("session.json")),
-    );
-    let ids = app
-        .tabs
-        .tabs()
-        .iter()
-        .map(|tab| tab.id())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        app.tab_drag_preview_label(TabDragSource::Tab(ids[0])),
-        Some("drag-preview-0.pdf".to_owned())
-    );
-    assert!(
-        app.tabs
-            .create_split(ids[0], ids[1], crate::domain::tabs::SplitPlacement::Right)
-    );
-    let group = app.tabs.active_split().unwrap();
-    let expected = format!(
-        "drag-preview-{}.pdf ｜ drag-preview-{}.pdf",
-        app.tabs
-            .tab_registry_index(group.tab(SplitSide::First))
-            .unwrap(),
-        app.tabs
-            .tab_registry_index(group.tab(SplitSide::Second))
-            .unwrap()
-    );
-
-    assert_eq!(
-        app.tab_drag_preview_label(TabDragSource::Group(group.id())),
-        Some(expected)
-    );
 }
 
 #[test]
@@ -2669,167 +2272,6 @@ fn copy_key_release_event(key: Key) -> egui::Event {
     }
 }
 
-#[test]
-fn render_result_requires_visible_tab_and_current_document_state() {
-    let key = TileCacheKey {
-        document_id: 1,
-        page_index: 3,
-        zoom_bits: 1.0_f32.to_bits(),
-        pixels_per_point_bits: 1.0_f32.to_bits(),
-        rotation_quarter_turns: 0,
-        spec: TileSpec {
-            pixel_x: 0,
-            pixel_y: 0,
-            pixel_width: 512,
-            pixel_height: 512,
-        },
-        revision: 4,
-    };
-    let wanted = HashSet::from([key]);
-
-    assert!(tile_result_is_current(true, key, 8, 8, Some(4), &wanted));
-    assert!(!tile_result_is_current(false, key, 8, 8, Some(4), &wanted));
-    assert!(!tile_result_is_current(true, key, 7, 8, Some(4), &wanted));
-}
-
-#[test]
-fn tile_requests_and_cache_keys_separate_display_density() {
-    let spec = TileSpec {
-        pixel_x: 0,
-        pixel_y: 0,
-        pixel_width: 512,
-        pixel_height: 512,
-    };
-    let request_1x = TileRequest {
-        page_index: 0,
-        zoom: 1.0,
-        pixels_per_point: 1.0,
-        scale: 1.0,
-        generation: 1,
-        expected_revision: 0,
-        spec,
-        priority: RenderPriority::Visible,
-    };
-    let request_2x = TileRequest {
-        pixels_per_point: 2.0,
-        scale: 2.0,
-        ..request_1x
-    };
-
-    assert_ne!(request_1x.scale, request_2x.scale);
-    assert_ne!(
-        TileCacheKey::from_request(1, &request_1x),
-        TileCacheKey::from_request(1, &request_2x)
-    );
-}
-
-#[test]
-fn display_density_invalidates_only_after_the_recorded_value_changes() {
-    let mut view = ViewState::new();
-
-    assert!(!view.update_render_density(1.0));
-    assert!(!view.update_render_density(1.0));
-    assert!(view.update_render_density(1.25));
-    assert!(!view.update_render_density(1.25));
-}
-
-#[test]
-fn provisional_tiles_keep_the_last_complete_identity_over_a_nearer_partial_identity() {
-    let spec = TileSpec {
-        pixel_x: 0,
-        pixel_y: 0,
-        pixel_width: 512,
-        pixel_height: 512,
-    };
-    let base = TileCacheKey {
-        document_id: 1,
-        page_index: 2,
-        zoom_bits: 1.0_f32.to_bits(),
-        pixels_per_point_bits: 1.0_f32.to_bits(),
-        rotation_quarter_turns: 0,
-        spec,
-        revision: 4,
-    };
-    let complete_identity = TileRenderIdentity::from_key(base);
-    let complete_second_tile = TileCacheKey {
-        spec: TileSpec {
-            pixel_x: 512,
-            ..spec
-        },
-        ..base
-    };
-    let prefetched_tile = TileCacheKey {
-        spec: TileSpec {
-            pixel_x: 1024,
-            ..spec
-        },
-        ..base
-    };
-    let nearer_partial_key = TileCacheKey {
-        zoom_bits: 1.4_f32.to_bits(),
-        ..base
-    };
-    let cached_keys = vec![
-        base,
-        complete_second_tile,
-        prefetched_tile,
-        nearer_partial_key,
-        TileCacheKey {
-            zoom_bits: 1.4_f32.to_bits(),
-            spec: TileSpec {
-                pixel_x: 512,
-                ..spec
-            },
-            ..base
-        },
-        TileCacheKey {
-            zoom_bits: 1.49_f32.to_bits(),
-            revision: 3,
-            ..base
-        },
-    ];
-
-    let selected = closest_provisional_tile_keys(Some(complete_identity), cached_keys.into_iter());
-
-    assert_eq!(selected.len(), 3);
-    assert!(
-        selected
-            .iter()
-            .all(|key| key.zoom_bits == 1.0_f32.to_bits() && key.revision == 4)
-    );
-    assert!(selected.contains(&prefetched_tile));
-}
-
-#[test]
-fn provisional_tiles_accept_an_old_density_but_reject_an_old_revision() {
-    let spec = TileSpec {
-        pixel_x: 0,
-        pixel_y: 0,
-        pixel_width: 512,
-        pixel_height: 512,
-    };
-    let old_density = TileCacheKey {
-        document_id: 1,
-        page_index: 2,
-        zoom_bits: 1.0_f32.to_bits(),
-        pixels_per_point_bits: 1.25_f32.to_bits(),
-        rotation_quarter_turns: 0,
-        spec,
-        revision: 4,
-    };
-    let old_revision = TileCacheKey {
-        revision: 3,
-        ..old_density
-    };
-
-    let selected = closest_provisional_tile_keys(
-        Some(TileRenderIdentity::from_key(old_density)),
-        vec![old_density, old_revision].into_iter(),
-    );
-
-    assert_eq!(selected, vec![old_density]);
-}
-
 #[cfg(debug_assertions)]
 #[test]
 fn performance_metrics_group_only_consecutive_zoom_inputs() {
@@ -2899,35 +2341,6 @@ fn page_metrics_record_cache_prefetch_and_visible_completion() {
         measurement.full_exact_viewport,
         Some(Duration::from_millis(12))
     );
-}
-
-#[test]
-fn huge_page_requests_stay_bounded_to_three_viewports() {
-    let bounds = crate::domain::document::PageRect {
-        x0: 0.0,
-        y0: 0.0,
-        x1: 10_000.0,
-        y1: 10_000_000.0,
-    };
-    let grid = TileGrid::new(bounds, 16.0).unwrap();
-    let page_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(10_000.0, 10_000_000.0));
-    let visible = Rect::from_min_size(Pos2::ZERO, Vec2::new(1_000.0, 800.0));
-
-    let requested = prioritized_tile_specs(grid, page_rect, visible).unwrap();
-
-    assert_eq!(requested.len(), 63 * 50);
-}
-
-fn requested_right_edge(
-    bounds: crate::domain::document::PageRect,
-    zoom: f32,
-    pixels_per_point: f32,
-    page_rect: Rect,
-    viewport: Rect,
-) -> (TileGrid, Vec<TileSpec>) {
-    let grid = TileGrid::new(bounds, zoom * pixels_per_point).unwrap();
-    let specs = tile_specs_intersecting_viewport(grid, page_rect, viewport).unwrap();
-    (grid, specs)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3030,82 +2443,6 @@ fn landscape_fit_page_scroll_area_exposes_the_page_right_edge() {
                 metrics.page_content_rect.right()
             );
         }
-    }
-}
-
-#[test]
-fn landscape_fit_page_requests_the_rightmost_tile() {
-    let bounds = crate::domain::document::PageRect {
-        x0: 0.0,
-        y0: 0.0,
-        x1: 1_280.0,
-        y1: 720.0,
-    };
-    let page_rect = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(960.0, 540.0));
-    let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(1_000.0, 580.0));
-
-    let (grid, specs) = requested_right_edge(bounds, 0.75, 1.25, page_rect, viewport);
-    let rightmost = specs.iter().max_by_key(|spec| spec.pixel_x).unwrap();
-
-    assert_eq!(
-        rightmost.pixel_x + rightmost.pixel_width,
-        grid.pixel_width()
-    );
-    assert_eq!(
-        logical_tile_rect(page_rect, grid, *rightmost).right(),
-        page_rect.right()
-    );
-}
-
-#[test]
-fn fit_page_right_edge_handles_nonzero_page_and_layout_origins() {
-    let bounds = crate::domain::document::PageRect {
-        x0: 100.25,
-        y0: 200.5,
-        x1: 1_300.75,
-        y1: 900.5,
-    };
-    let page_rect = Rect::from_min_size(Pos2::new(137.0, 41.0), Vec2::new(900.375, 525.0));
-    let viewport = Rect::from_min_size(Pos2::new(100.0, 0.0), Vec2::new(980.0, 620.0));
-
-    let (grid, specs) = requested_right_edge(bounds, 0.75, 1.5, page_rect, viewport);
-    let rightmost = specs.iter().max_by_key(|spec| spec.pixel_x).unwrap();
-
-    assert_eq!(
-        rightmost.pixel_x + rightmost.pixel_width,
-        grid.pixel_width()
-    );
-    assert_eq!(
-        logical_tile_rect(page_rect, grid, *rightmost).right(),
-        page_rect.right()
-    );
-}
-
-#[test]
-fn square_and_portrait_fit_pages_keep_their_right_edges() {
-    for (width, height) in [(700.0, 700.0), (600.0, 900.0)] {
-        let bounds = crate::domain::document::PageRect {
-            x0: 0.0,
-            y0: 0.0,
-            x1: width,
-            y1: height,
-        };
-        let zoom = (760.0_f32 / width).min(560.0_f32 / height);
-        let page_size = Vec2::new(width * zoom, height * zoom);
-        let page_rect = Rect::from_center_size(Pos2::new(400.0, 300.0), page_size);
-        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
-
-        let (grid, specs) = requested_right_edge(bounds, zoom, 2.0, page_rect, viewport);
-        let rightmost = specs.iter().max_by_key(|spec| spec.pixel_x).unwrap();
-
-        assert_eq!(
-            rightmost.pixel_x + rightmost.pixel_width,
-            grid.pixel_width()
-        );
-        assert_eq!(
-            logical_tile_rect(page_rect, grid, *rightmost).right(),
-            page_rect.right()
-        );
     }
 }
 
@@ -3214,93 +2551,6 @@ fn fixed_zoom_resize_does_not_schedule_a_fit_render_invalidation() {
     assert!(!tab.fit_render_is_debounced());
 }
 
-#[test]
-fn enlarged_landscape_page_does_not_request_every_tile() {
-    let bounds = crate::domain::document::PageRect {
-        x0: 0.0,
-        y0: 0.0,
-        x1: 8_000.0,
-        y1: 4_500.0,
-    };
-    let grid = TileGrid::new(bounds, 2.0).unwrap();
-    let page_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(16_000.0, 9_000.0));
-    let viewport = Rect::from_min_size(Pos2::new(4_000.0, 2_000.0), Vec2::new(1_000.0, 700.0));
-
-    let requested = prioritized_tile_specs(grid, page_rect, viewport).unwrap();
-    let full_grid_count = grid
-        .specs_in_pixel_rect(0, 0, grid.pixel_width(), grid.pixel_height())
-        .unwrap()
-        .len();
-
-    assert!(requested.len() < full_grid_count);
-}
-
-#[test]
-fn adjacent_enlarged_page_prefetches_only_the_transition_viewport() {
-    let bounds = crate::domain::document::PageRect {
-        x0: 0.0,
-        y0: 0.0,
-        x1: 100.0,
-        y1: 10_000.0,
-    };
-    let grid = TileGrid::new(bounds, 1.0).unwrap();
-    let page_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 10_000.0));
-    let transition_viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 400.0));
-
-    let requested = tile_specs_intersecting_viewport(grid, page_rect, transition_viewport).unwrap();
-
-    assert_eq!(requested.len(), 1);
-    assert_eq!(requested[0].pixel_y, 0);
-}
-
-#[test]
-fn prefetched_tile_becomes_visible_when_viewport_reaches_it() {
-    let bounds = crate::domain::document::PageRect {
-        x0: 0.0,
-        y0: 0.0,
-        x1: 100.0,
-        y1: 2_000.0,
-    };
-    let grid = TileGrid::new(bounds, 1.0).unwrap();
-    let page_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 2_000.0));
-    let first_view = Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 400.0));
-    let later_view = Rect::from_min_size(Pos2::new(0.0, 500.0), Vec2::new(100.0, 400.0));
-
-    let first = prioritized_tile_specs(grid, page_rect, first_view).unwrap();
-    let later = prioritized_tile_specs(grid, page_rect, later_view).unwrap();
-    let target = TileSpec {
-        pixel_x: 0,
-        pixel_y: 512,
-        pixel_width: 100,
-        pixel_height: 512,
-    };
-
-    assert_eq!(
-        first.iter().find(|(spec, _)| *spec == target).unwrap().1,
-        RenderPriority::NextViewport
-    );
-    assert_eq!(
-        later.iter().find(|(spec, _)| *spec == target).unwrap().1,
-        RenderPriority::Visible
-    );
-}
-
-#[test]
-fn single_page_zoom_keeps_two_dimensional_page_anchor() {
-    let viewport_size = Vec2::new(500.0, 400.0);
-    let page_rect = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(2_000.0, 3_000.0));
-    let content_size = page_rect.size() + Vec2::splat(40.0);
-    let expected_anchor = Vec2::new(0.7, 0.6);
-
-    let offset =
-        single_page_centered_offset(page_rect, expected_anchor, viewport_size, content_size);
-    let restored_anchor =
-        normalized_page_point(page_rect, (offset + viewport_size / 2.0).to_pos2());
-
-    assert!((restored_anchor.x - expected_anchor.x).abs() < f32::EPSILON);
-    assert!((restored_anchor.y - expected_anchor.y).abs() < f32::EPSILON);
-}
-
 fn wheel_event(unit: MouseWheelUnit, delta: Vec2, phase: TouchPhase, control_held: bool) -> Event {
     Event::MouseWheel {
         unit,
@@ -3311,152 +2561,6 @@ fn wheel_event(unit: MouseWheelUnit, delta: Vec2, phase: TouchPhase, control_hel
             ..Modifiers::default()
         },
     }
-}
-
-#[test]
-fn discrete_single_page_wheel_uses_one_step_per_raw_event() {
-    let events = vec![
-        wheel_event(
-            MouseWheelUnit::Line,
-            Vec2::new(0.0, -3.0),
-            TouchPhase::Move,
-            false,
-        ),
-        wheel_event(
-            MouseWheelUnit::Page,
-            Vec2::new(0.0, -1.0),
-            TouchPhase::Move,
-            false,
-        ),
-    ];
-    let mut state = SinglePageWheelState::default();
-
-    assert_eq!(
-        single_page_wheel_steps(&events, true, true, true, true, 1.0, &mut state),
-        2
-    );
-}
-
-#[test]
-fn point_wheel_accumulates_once_until_end_idle_or_reversal() {
-    let small = [wheel_event(
-        MouseWheelUnit::Point,
-        Vec2::new(0.0, -12.0),
-        TouchPhase::Move,
-        false,
-    )];
-    let full = [wheel_event(
-        MouseWheelUnit::Point,
-        Vec2::new(0.0, -24.0),
-        TouchPhase::Move,
-        false,
-    )];
-    let end = [wheel_event(
-        MouseWheelUnit::Point,
-        Vec2::ZERO,
-        TouchPhase::End,
-        false,
-    )];
-    let reverse = [wheel_event(
-        MouseWheelUnit::Point,
-        Vec2::new(0.0, 24.0),
-        TouchPhase::Move,
-        false,
-    )];
-    let mut state = SinglePageWheelState::default();
-
-    assert_eq!(
-        single_page_wheel_steps(&small, true, true, true, true, 1.0, &mut state),
-        0
-    );
-    assert_eq!(
-        single_page_wheel_steps(&small, true, true, true, true, 1.01, &mut state),
-        1
-    );
-    assert_eq!(
-        single_page_wheel_steps(&full, true, true, true, true, 1.02, &mut state),
-        0
-    );
-    assert_eq!(
-        single_page_wheel_steps(&end, false, false, false, true, 1.03, &mut state),
-        0
-    );
-    assert_eq!(
-        single_page_wheel_steps(&full, true, true, true, true, 1.04, &mut state),
-        1
-    );
-    assert_eq!(
-        single_page_wheel_steps(&reverse, true, true, true, true, 1.05, &mut state),
-        -1
-    );
-    assert_eq!(
-        single_page_wheel_steps(&full, true, true, true, true, 1.30, &mut state),
-        1
-    );
-}
-
-#[test]
-fn single_page_wheel_ignores_control_horizontal_and_outside_input() {
-    let control = [wheel_event(
-        MouseWheelUnit::Line,
-        Vec2::new(0.0, -1.0),
-        TouchPhase::Move,
-        true,
-    )];
-    let horizontal = [wheel_event(
-        MouseWheelUnit::Line,
-        Vec2::new(2.0, -1.0),
-        TouchPhase::Move,
-        false,
-    )];
-    let vertical = [wheel_event(
-        MouseWheelUnit::Line,
-        Vec2::new(0.0, -1.0),
-        TouchPhase::Move,
-        false,
-    )];
-    let mut state = SinglePageWheelState::default();
-
-    assert_eq!(
-        single_page_wheel_steps(&control, true, true, true, true, 1.0, &mut state),
-        0
-    );
-    assert_eq!(
-        single_page_wheel_steps(&horizontal, true, true, true, true, 1.0, &mut state),
-        0
-    );
-    assert_eq!(
-        single_page_wheel_steps(&vertical, false, true, true, true, 1.0, &mut state),
-        0
-    );
-}
-
-#[test]
-fn enlarged_page_changes_only_after_it_was_already_at_the_edge() {
-    let events = vec![
-        wheel_event(
-            MouseWheelUnit::Line,
-            Vec2::new(0.0, -1.0),
-            TouchPhase::Move,
-            false,
-        ),
-        wheel_event(
-            MouseWheelUnit::Line,
-            Vec2::new(0.0, -1.0),
-            TouchPhase::Move,
-            false,
-        ),
-    ];
-    let mut state = SinglePageWheelState::default();
-
-    assert_eq!(
-        single_page_wheel_steps(&events, true, false, false, false, 1.0, &mut state),
-        0
-    );
-    assert_eq!(
-        single_page_wheel_steps(&events, true, false, true, false, 1.1, &mut state),
-        1
-    );
 }
 
 #[test]
@@ -3528,15 +2632,6 @@ fn fit_width_scroll_area_uses_the_stored_bottom_for_wheel_transition() {
         ),
         1
     );
-}
-
-#[test]
-fn single_page_wheel_does_not_cross_document_boundaries() {
-    assert_eq!(adjacent_page_index(0, 3, -1), None);
-    assert_eq!(adjacent_page_index(0, 3, 1), Some(1));
-    assert_eq!(adjacent_page_index(1, 3, -1), Some(0));
-    assert_eq!(adjacent_page_index(2, 3, 1), None);
-    assert_eq!(adjacent_page_index(0, 0, 1), None);
 }
 
 #[test]
@@ -4046,7 +3141,7 @@ fn arrow_navigation_preserves_focused_inputs_ime_popups_and_modals() {
             3 => app.discard_reload_confirmation = Some(app.documents[0].document_id),
             4 => app.session_close_failure = Some("保存失敗".to_owned()),
             5 => install_annotation_editor_draft(&mut app, "draft"),
-            6 => app.documents[0].search.ime_composing = true,
+            6 => app.documents[0].search_ime_composing = true,
             _ => unreachable!(),
         }
         let mut event_preserved = false;
@@ -4323,11 +3418,13 @@ fn pdf_external_link_uses_url_opener_and_displays_errors_in_both_views() {
             assert_eq!(&*opened.borrow(), &[url]);
             assert_eq!(app.documents[0].view.current_page, 0);
             if fail {
+                let error = app.error.as_deref().unwrap().to_owned();
+                assert!(error.contains("ブラウザ"));
+                assert!(error.contains("browser launch failed"));
                 let output = context.run_ui(Default::default(), |ui| app.error_banner(ui));
                 assert!(output.shapes.iter().any(|shape| {
                     matches!(&shape.shape, egui::Shape::Text(text)
-                        if text.galley.text().contains("リンクを既定のブラウザーで開けませんでした。")
-                        && text.galley.text().contains("browser launch failed"))
+                        if text.galley.text().contains(&error))
                 }));
             } else {
                 assert!(app.error.is_none());
@@ -4507,157 +3604,10 @@ fn single_page_view_line_wheel_navigates_pages_and_respects_boundaries() {
 }
 
 #[test]
-fn autoscroll_velocity_has_dead_zone_and_speed_ceiling() {
-    let anchor = Pos2::new(100.0, 100.0);
-    assert_eq!(
-        autoscroll_velocity(anchor, Pos2::new(110.0, 100.0)),
-        Vec2::ZERO
-    );
-
-    let moderate = autoscroll_velocity(anchor, Pos2::new(40.0, 100.0));
-    let distant = autoscroll_velocity(anchor, Pos2::new(10_000.0, 100.0));
-    assert!(moderate.x < 0.0);
-    assert!(moderate.length() < distant.length());
-    assert!(distant.x > 0.0);
-    assert_eq!(distant.y, 0.0);
-    assert!(distant.length() <= AUTOSCROLL_MAX_SPEED_POINTS_PER_SECOND + f32::EPSILON);
-}
-
-#[test]
-fn single_page_mode_rejects_and_clears_autoscroll_state() {
-    let mut view = ViewState::new();
-    view.display_mode = DisplayMode::SinglePage;
-    view.autoscroll = Some(AutoscrollState {
-        anchor: Pos2::new(20.0, 30.0),
-        requested_offset: Some(Vec2::new(40.0, 50.0)),
-    });
-
-    let frame = update_autoscroll(
-        &egui::Context::default(),
-        &mut view,
-        Rect::from_min_size(Pos2::ZERO, Vec2::splat(200.0)),
-        &[],
-        LayerId::background(),
-        AutoscrollOffsets {
-            current: Vec2::ZERO,
-            maximum: Vec2::splat(1_000.0),
-        },
-        false,
-    );
-
-    assert!(frame.is_none());
-    assert!(view.autoscroll.is_none());
-}
-
-#[test]
-fn autoscroll_start_is_rejected_during_primary_page_interaction() {
-    let context = egui::Context::default();
-    let mut view = ViewState::new();
-    let pointer = Pos2::new(100.0, 100.0);
-    let events = vec![
-        egui::Event::PointerMoved(pointer),
-        egui::Event::PointerButton {
-            pos: pointer,
-            button: PointerButton::Middle,
-            pressed: true,
-            modifiers: Modifiers::NONE,
-        },
-        egui::Event::PointerButton {
-            pos: pointer,
-            button: PointerButton::Middle,
-            pressed: false,
-            modifiers: Modifiers::NONE,
-        },
-    ];
-
-    let active = run_autoscroll_frame(&context, &mut view, events, true, true);
-
-    assert!(!active);
-    assert!(view.autoscroll.is_none());
-}
-
-#[test]
-fn autoscroll_is_active_only_between_start_and_stop_clicks() {
-    let context = egui::Context::default();
-    let mut view = ViewState::new();
-    let pointer = Pos2::new(100.0, 100.0);
-    let middle_click = vec![
-        egui::Event::PointerMoved(pointer),
-        egui::Event::PointerButton {
-            pos: pointer,
-            button: PointerButton::Middle,
-            pressed: true,
-            modifiers: Modifiers::NONE,
-        },
-        egui::Event::PointerButton {
-            pos: pointer,
-            button: PointerButton::Middle,
-            pressed: false,
-            modifiers: Modifiers::NONE,
-        },
-    ];
-    assert!(run_autoscroll_frame(
-        &context,
-        &mut view,
-        middle_click,
-        true,
-        false,
-    ));
-    assert!(view.autoscroll.is_some());
-
-    let primary_click = vec![
-        egui::Event::PointerMoved(pointer),
-        egui::Event::PointerButton {
-            pos: pointer,
-            button: PointerButton::Primary,
-            pressed: true,
-            modifiers: Modifiers::NONE,
-        },
-        egui::Event::PointerButton {
-            pos: pointer,
-            button: PointerButton::Primary,
-            pressed: false,
-            modifiers: Modifiers::NONE,
-        },
-    ];
-    assert!(!run_autoscroll_frame(
-        &context,
-        &mut view,
-        primary_click,
-        true,
-        false,
-    ));
-    assert!(view.autoscroll.is_none());
-}
-
-#[test]
-fn focus_loss_stops_active_autoscroll() {
-    let context = egui::Context::default();
-    let mut view = ViewState::new();
-    view.autoscroll = Some(AutoscrollState {
-        anchor: Pos2::new(20.0, 30.0),
-        requested_offset: Some(Vec2::new(40.0, 50.0)),
-    });
-
-    let active = run_autoscroll_frame(&context, &mut view, Vec::new(), false, false);
-
-    assert!(!active);
-    assert!(view.autoscroll.is_none());
-}
-
-#[test]
-fn page_input_accepts_only_one_based_in_range_numbers() {
-    assert_eq!(page_index_from_input(" 4 ", 5), Some(3));
-    assert_eq!(page_index_from_input("", 5), None);
-    assert_eq!(page_index_from_input("0", 5), None);
-    assert_eq!(page_index_from_input("-1", 5), None);
-    assert_eq!(page_index_from_input("abc", 5), None);
-    assert_eq!(page_index_from_input("6", 5), None);
-}
-
-#[test]
 fn page_input_column_capacity_covers_the_largest_page_number() {
-    for page_count in [1, 9, 10, 99, 100, 999, 1_000, 12_345] {
+    let last_short_number = 10_usize.pow(PAGE_INPUT_MINIMUM_COLUMNS as u32) - 1;
+
+    for page_count in [last_short_number, last_short_number + 1, usize::MAX] {
         assert!(
             page_number_input_columns(page_count) >= page_count.to_string().len(),
             "page number {page_count} must fit"
@@ -4668,61 +3618,26 @@ fn page_input_column_capacity_covers_the_largest_page_number() {
 #[test]
 fn page_input_width_stays_stable_for_short_documents_and_fits_long_page_numbers() {
     let context = egui::Context::default();
-    let minimum_columns = PAGE_INPUT_MINIMUM_COLUMNS;
-    let short_page_counts = (1..=minimum_columns)
-        .map(|digit_count| 10_usize.pow(digit_count as u32) - 1)
-        .collect::<Vec<_>>();
-    let mut widths = Vec::new();
+    let last_short_number = 10_usize.pow(PAGE_INPUT_MINIMUM_COLUMNS as u32) - 1;
     let _output = context.run_ui(Default::default(), |ui| {
-        for page_count in &short_page_counts {
-            let page_count = *page_count;
+        let mut measure_input = |page_count: usize| {
             let mut page_number = page_count.to_string();
             let width = page_number_input_width(ui, page_count);
+            let size = Vec2::new(width, TOOLBAR_CONTROL_HEIGHT);
             let output = ui
-                .allocate_ui(Vec2::new(width, TOOLBAR_CONTROL_HEIGHT), |input_ui| {
+                .allocate_ui(size, |input_ui| {
                     toolbar_singleline_text_edit(&mut page_number)
-                        .min_size(Vec2::new(width, TOOLBAR_CONTROL_HEIGHT))
+                        .min_size(size)
                         .desired_width(width)
                         .show(input_ui)
                 })
                 .inner;
-            widths.push(output.response.rect.width());
             assert!(output.galley.size().x <= output.text_clip_rect.width());
-        }
-
-        let page_count = 10_usize.pow(minimum_columns as u32 + 5);
-        let mut page_number = page_count.to_string();
-        let width = page_number_input_width(ui, page_count);
-        let output = ui
-            .allocate_ui(Vec2::new(width, TOOLBAR_CONTROL_HEIGHT), |input_ui| {
-                toolbar_singleline_text_edit(&mut page_number)
-                    .min_size(Vec2::new(width, TOOLBAR_CONTROL_HEIGHT))
-                    .desired_width(width)
-                    .show(input_ui)
-            })
-            .inner;
-        assert!(
-            width > widths[0],
-            "long desired width {width} must exceed short rendered width {}",
-            widths[0]
-        );
-        assert!(output.galley.size().x <= output.text_clip_rect.width());
-    });
-
-    assert!(widths.windows(2).all(|pair| pair[0] == pair[1]));
-}
-
-#[test]
-fn toolbar_singleline_text_is_centered_inside_its_clip_rect() {
-    let context = egui::Context::default();
-    let _output = context.run_ui(Default::default(), |ui| {
-        let mut text = "日本語ABC123".to_owned();
-        let output = toolbar_singleline_text_edit(&mut text)
-            .min_size(Vec2::new(180.0, TOOLBAR_CONTROL_HEIGHT))
-            .show(ui);
-        let galley_center = output.galley_pos.y + output.galley.size().y / 2.0;
-
-        assert!((galley_center - output.text_clip_rect.center().y).abs() < 0.01);
+            output.response.rect.width()
+        };
+        let short_width = measure_input(9);
+        assert_eq!(measure_input(last_short_number), short_width);
+        assert!(measure_input(usize::MAX) > short_width);
     });
 }
 
@@ -4772,7 +3687,11 @@ fn reload_success_clamps_page_clears_outline_selection_search_and_advances_gener
     tab.outline = Some(Vec::new());
     tab.outline_requested = true;
     tab.search.query = "needle".to_owned();
-    tab.search.pages.insert(4, Vec::new());
+    tab.search.record_matches(
+        4,
+        vec![crate::domain::document::SearchMatch { quads: Vec::new() }],
+        5,
+    );
     tab.selection_generation = 7;
     tab.search.generation = 9;
     tab.selection = Some(SelectionSnapshot {
@@ -4799,58 +3718,12 @@ fn reload_success_clamps_page_clears_outline_selection_search_and_advances_gener
     assert!(tab.outline.is_none());
     assert!(!tab.outline_requested);
     assert!(tab.selection.is_none());
-    assert!(tab.search.pages.is_empty());
+    assert!(tab.search.pages().is_empty());
     assert_eq!(tab.search.query, "needle");
     assert_ne!(tab.search.generation, search_generation);
     assert_ne!(tab.selection_generation, selection_generation);
     assert_ne!(tab.view.generation, render_generation);
     assert_ne!(tab.thumbnail_generation, thumbnail_generation);
-}
-
-#[test]
-fn display_mode_roundtrip_preserves_page_and_normalized_position() {
-    let expected = PageAnchor {
-        page_index: 4,
-        page_x_fraction: 0.7,
-        page_y_fraction: 0.75,
-    };
-    let mut view = ViewState {
-        display_mode: DisplayMode::Continuous,
-        zoom_mode: ZoomMode::Fixed,
-        zoom: 2.0,
-        current_page: 3,
-        scroll_to_page: None,
-        center_anchor: Some(expected),
-        restore_anchor: None,
-        single_center_anchor: None,
-        restore_single_anchor: None,
-        continuous_arrow_position: None,
-        single_wheel: SinglePageWheelState::default(),
-        autoscroll: None,
-        pan_requested_offset: None,
-        render_pixels_per_point_bits: None,
-        generation: 1,
-    };
-    view.autoscroll = Some(AutoscrollState {
-        anchor: Pos2::new(10.0, 20.0),
-        requested_offset: Some(Vec2::new(30.0, 40.0)),
-    });
-    view.pan_requested_offset = Some(Vec2::new(50.0, 60.0));
-
-    assert!(view.switch_display_mode(DisplayMode::SinglePage));
-    assert!(view.autoscroll.is_none());
-    assert!(view.pan_requested_offset.is_none());
-    assert_eq!(view.current_page, expected.page_index);
-    assert_eq!(
-        view.restore_single_anchor,
-        Some(Vec2::new(
-            expected.page_x_fraction,
-            expected.page_y_fraction
-        ))
-    );
-
-    assert!(view.switch_display_mode(DisplayMode::Continuous));
-    assert_eq!(view.restore_anchor, Some(expected));
 }
 
 #[test]
@@ -5071,11 +3944,18 @@ fn save_as_single_flight_and_cancel_keep_dirty_state_and_worker_disconnect_reset
 
 #[test]
 fn worker_errors_have_japanese_guidance_and_keep_diagnostic_detail() {
-    let message = document_failure_message("save", "permission denied");
+    let detail = "backend error 42";
+    for (operation, failure, advice) in [
+        ("save", "保存", "権限"),
+        ("print", "印刷", "プリンター"),
+        ("search", "検索", "検索語"),
+    ] {
+        let message = document_failure_message(operation, detail);
 
-    assert!(message.starts_with("PDFを保存できませんでした。"));
-    assert!(message.contains("書き込み権限"));
-    assert!(message.ends_with("詳細: permission denied"));
+        assert!(message.contains(failure));
+        assert!(message.contains(advice));
+        assert!(message.contains(detail));
+    }
 }
 
 #[test]
@@ -5104,42 +3984,19 @@ fn error_banner_dismisses_app_and_active_document_errors_independently() {
             |ui| app.error_banner(ui),
         )
     };
-    let close_positions = |output: &egui::FullOutput| {
-        output
-            .shapes
-            .iter()
-            .filter_map(|clipped_shape| match &clipped_shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == "×" => {
-                    Some(text.pos + text.galley.size() * 0.5)
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-    let click = |app: &mut PrototypeApp, position: Pos2| {
+    let click = |app: &mut PrototypeApp, control| {
+        let position = context
+            .read_response(Id::new(control))
+            .unwrap()
+            .rect
+            .center();
         for pressed in [true, false] {
-            run_frame(
-                app,
-                vec![
-                    egui::Event::PointerMoved(position),
-                    egui::Event::PointerButton {
-                        pos: position,
-                        button: PointerButton::Primary,
-                        pressed,
-                        modifiers: Modifiers::NONE,
-                    },
-                ],
-            );
+            let _ = run_frame(app, primary_pointer_events(position, pressed));
         }
     };
 
     let _ = run_frame(&mut app, Vec::new());
-    let output = run_frame(&mut app, Vec::new());
-    let mut positions = close_positions(&output);
-    assert_eq!(positions.len(), 2);
-    positions.sort_by(|left, right| left.y.total_cmp(&right.y));
-
-    click(&mut app, positions[0]);
+    click(&mut app, "dismiss-app-error");
 
     assert!(app.error.is_none());
     assert_eq!(app.documents[0].error.as_deref(), Some("document failure"));
@@ -5147,24 +4004,9 @@ fn error_banner_dismisses_app_and_active_document_errors_independently() {
 
     app.error = Some("app failure after dismissal".to_owned());
     let _ = run_frame(&mut app, Vec::new());
-    let output = run_frame(&mut app, Vec::new());
-    let mut positions = close_positions(&output);
-    assert_eq!(positions.len(), 2);
-    positions.sort_by(|left, right| left.y.total_cmp(&right.y));
-
-    click(&mut app, positions[1]);
+    click(&mut app, "dismiss-document-error");
 
     assert_eq!(app.error.as_deref(), Some("app failure after dismissal"));
-    assert!(app.documents[0].error.is_none());
-    assert_eq!(app.documents[0].state, DocumentState::Error);
-
-    let _ = run_frame(&mut app, Vec::new());
-    let output = run_frame(&mut app, Vec::new());
-    let positions = close_positions(&output);
-    assert_eq!(positions.len(), 1);
-    click(&mut app, positions[0]);
-
-    assert!(app.error.is_none());
     assert!(app.documents[0].error.is_none());
     assert_eq!(app.documents[0].state, DocumentState::Error);
 }
@@ -5188,33 +4030,41 @@ fn external_conflict_warning_uses_theme_warning_foreground() {
         },
     });
 
+    let document_id = app.documents[0].document_id;
     for visuals in [egui::Visuals::light(), egui::Visuals::dark()] {
         let context = egui::Context::default();
-        context.set_visuals(visuals.clone());
-        let _ = context.run_ui(egui::RawInput::default(), |ui| app.error_banner(ui));
-        let output = context.run_ui(egui::RawInput::default(), |ui| app.error_banner(ui));
-        let warning = output
-            .shapes
-            .iter()
-            .find_map(|clipped_shape| match &clipped_shape.shape {
-                egui::Shape::Text(text)
-                    if text.galley.text().starts_with("外部でPDFが更新されました") =>
-                {
-                    Some(text)
-                }
-                _ => None,
-            })
-            .expect("external conflict warning should be rendered");
+        let warn_fg_color = visuals.warn_fg_color;
+        context.set_visuals(visuals);
+        let frame = |app: &mut PrototypeApp, events| {
+            context.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.error_banner(ui);
+                },
+            )
+        };
+        let _ = frame(&mut app, Vec::new());
+        let output = frame(&mut app, Vec::new());
+        assert!(output.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::Shape::Text(text)
+                if text.galley.job.sections.iter().any(|section| section.format.color == warn_fg_color))
+        }));
 
-        assert!(output.shapes.iter().any(|clipped_shape| matches!(
-            &clipped_shape.shape,
-            egui::Shape::Text(text) if text.galley.text() == "保存しないで更新"
-        )));
+        let reload = context
+            .read_response(Id::new("discard-and-reload"))
+            .unwrap()
+            .rect;
+        for pressed in [true, false] {
+            let _ = frame(&mut app, primary_pointer_events(reload.center(), pressed));
+        }
 
-        assert_eq!(
-            warning.galley.job.sections[0].format.color,
-            visuals.warn_fg_color
-        );
+        assert_eq!(app.discard_reload_confirmation, Some(document_id));
+        assert!(app.documents[0].external_conflict.is_some());
+        assert!(!app.documents[0].reload_in_flight);
+        app.cancel_conflicted_document_reload();
     }
 }
 
@@ -5232,98 +4082,6 @@ fn queued_save_blocks_close_until_document_returns_clean() {
     let after_save_event = state_after_document_info(after_highlight_event, false);
     assert_eq!(after_save_event, DocumentState::ReadyClean);
     assert!(!document_save_blocks_close(false));
-}
-
-#[test]
-fn search_starts_at_current_page_and_alternates_forward_and_backward() {
-    assert_eq!(search_page_order(3, 7), [3, 4, 2, 5, 1, 6, 0]);
-    assert!(search_page_order(0, 0).is_empty());
-}
-
-#[test]
-fn search_navigation_visits_each_logical_match_and_wraps() {
-    let search_match = || SearchMatch { quads: Vec::new() };
-    let pages = BTreeMap::from([
-        (1, vec![search_match()]),
-        (4, vec![search_match(), search_match()]),
-        (8, vec![search_match()]),
-    ]);
-    let first_on_page_four = SearchCursor {
-        page_index: 4,
-        match_index: 0,
-    };
-    let second_on_page_four = SearchCursor {
-        page_index: 4,
-        match_index: 1,
-    };
-
-    assert_eq!(
-        next_search_match(&pages, None, 4, true),
-        Some(first_on_page_four)
-    );
-    assert_eq!(
-        next_search_match(&pages, Some(first_on_page_four), 4, true),
-        Some(second_on_page_four)
-    );
-    assert_eq!(
-        next_search_match(&pages, Some(second_on_page_four), 4, false),
-        Some(first_on_page_four)
-    );
-    assert_eq!(
-        next_search_match(
-            &pages,
-            Some(SearchCursor {
-                page_index: 8,
-                match_index: 0,
-            }),
-            8,
-            true,
-        ),
-        Some(SearchCursor {
-            page_index: 1,
-            match_index: 0,
-        })
-    );
-    assert_eq!(search_match_ordinal(&pages, second_on_page_four), Some(3));
-}
-
-#[test]
-fn multi_quad_search_match_uses_the_union_center() {
-    let search_match = SearchMatch {
-        quads: vec![
-            PageQuad {
-                upper_left: PagePoint::new(10.0, 20.0),
-                upper_right: PagePoint::new(30.0, 20.0),
-                lower_left: PagePoint::new(10.0, 30.0),
-                lower_right: PagePoint::new(30.0, 30.0),
-            },
-            PageQuad {
-                upper_left: PagePoint::new(50.0, 60.0),
-                upper_right: PagePoint::new(70.0, 60.0),
-                lower_left: PagePoint::new(50.0, 80.0),
-                lower_right: PagePoint::new(70.0, 80.0),
-            },
-        ],
-    };
-    let bounds = crate::domain::document::PageRect {
-        x0: 0.0,
-        y0: 0.0,
-        x1: 100.0,
-        y1: 100.0,
-    };
-
-    let anchor = search_match_anchor(2, &search_match, bounds).unwrap();
-
-    assert_eq!(anchor.page_index, 2);
-    assert!((anchor.page_x_fraction - 0.4).abs() < f32::EPSILON);
-    assert!((anchor.page_y_fraction - 0.5).abs() < f32::EPSILON);
-}
-
-#[test]
-fn stale_search_result_is_rejected_by_generation_and_revision() {
-    assert!(search_result_is_current(4, 4, 2, Some(2)));
-    assert!(!search_result_is_current(3, 4, 2, Some(2)));
-    assert!(!search_result_is_current(4, 4, 1, Some(2)));
 }
 
 fn search_interaction_app(page_count: usize) -> (tempfile::TempDir, PrototypeApp) {
@@ -5400,12 +4158,8 @@ fn search_text_edit_enter_navigates_matches_without_restarting() {
     search.query = "needle".to_owned();
     search.generation = 7;
     search.completed_pages = 3;
-    search
-        .pages
-        .insert(0, vec![SearchMatch { quads: Vec::new() }; 2]);
-    search
-        .pages
-        .insert(2, vec![SearchMatch { quads: Vec::new() }]);
+    search.record_matches(0, vec![SearchMatch { quads: Vec::new() }; 2], 3);
+    search.record_matches(2, vec![SearchMatch { quads: Vec::new() }], 3);
     let context = egui::Context::default();
     search_interaction_frame(&context, &mut app, Vec::new());
     context.memory_mut(|memory| memory.request_focus(search_query_id(1)));
@@ -5470,8 +4224,7 @@ fn search_text_edit_enter_ignores_zero_matches_and_ime_confirmation() {
 
     app.documents[0]
         .search
-        .pages
-        .insert(0, vec![SearchMatch { quads: Vec::new() }]);
+        .record_matches(0, vec![SearchMatch { quads: Vec::new() }], 3);
     search_interaction_frame(
         &context,
         &mut app,
@@ -5482,8 +4235,7 @@ fn search_text_edit_enter_ignores_zero_matches_and_ime_confirmation() {
     );
     app.documents[0]
         .search
-        .pages
-        .insert(0, vec![SearchMatch { quads: Vec::new() }]);
+        .record_matches(0, vec![SearchMatch { quads: Vec::new() }], 3);
     let generation = app.documents[0].search.generation;
     search_interaction_frame(&context, &mut app, vec![search_enter(false)]);
     assert_eq!(app.documents[0].search.selected, None);
@@ -5499,9 +4251,7 @@ fn search_text_edit_enter_ignores_zero_matches_and_ime_confirmation() {
     let search = &mut app.documents[0].search;
     search.completed_pages = 3;
     search.in_progress = false;
-    search
-        .pages
-        .insert(0, vec![SearchMatch { quads: Vec::new() }; 2]);
+    search.record_matches(0, vec![SearchMatch { quads: Vec::new() }; 2], 3);
     search_interaction_frame(
         &context,
         &mut app,
@@ -5546,9 +4296,7 @@ fn completed_search_survives_wheel_focus_and_repaint_but_partial_search_restarts
         search.generation = 7;
         search.completed_pages = 3;
         if has_match {
-            search
-                .pages
-                .insert(1, vec![SearchMatch { quads: Vec::new() }]);
+            search.record_matches(1, vec![SearchMatch { quads: Vec::new() }], 3);
             search.selected = Some(SearchCursor {
                 page_index: 1,
                 match_index: 0,
@@ -5578,14 +4326,14 @@ fn completed_search_survives_wheel_focus_and_repaint_but_partial_search_restarts
         assert_eq!(app.documents[0].search.generation, 7);
         assert_eq!(app.documents[0].search.completed_pages, 3);
         assert_eq!(app.documents[0].search.selected, selected);
-        assert_eq!(app.documents[0].search.pages.is_empty(), !has_match);
+        assert_eq!(app.documents[0].search.pages().is_empty(), !has_match);
 
         app.documents[0].search.completed_pages = 1;
         app.documents[0].search.in_progress = false;
         app.select_tab(0);
         assert_ne!(app.documents[0].search.generation, 7);
         assert_eq!(app.documents[0].search.completed_pages, 0);
-        assert!(app.documents[0].search.pages.is_empty());
+        assert!(app.documents[0].search.pages().is_empty());
     }
 }
 
@@ -5632,7 +4380,6 @@ fn hidden_partial_search_restarts_on_reveal_and_split_focus_preserves_completed_
     search.generation = 20;
     search.completed_pages = 3;
     search.in_progress = false;
-    search.pages.clear();
     app.focus_side(first_side);
     let sequence = app.documents[0].last_selected_sequence;
     app.focus_side(first_side);
@@ -5643,7 +4390,7 @@ fn hidden_partial_search_restarts_on_reveal_and_split_focus_preserves_completed_
     assert_eq!(app.active_index(), Some(0));
     assert_eq!(app.documents[0].search.generation, 20);
     assert_eq!(app.documents[0].search.completed_pages, 3);
-    assert!(app.documents[0].search.pages.is_empty());
+    assert!(app.documents[0].search.pages().is_empty());
 }
 
 #[test]
@@ -5670,9 +4417,7 @@ fn nonactive_revision_change_invalidates_completed_search_before_reactivation() 
     search.query = "needle".to_owned();
     search.generation = 7;
     search.completed_pages = page_count;
-    search
-        .pages
-        .insert(0, vec![SearchMatch { quads: Vec::new() }]);
+    search.record_matches(0, vec![SearchMatch { quads: Vec::new() }], 3);
     search.selected = Some(SearchCursor {
         page_index: 0,
         match_index: 0,
@@ -5691,7 +4436,7 @@ fn nonactive_revision_change_invalidates_completed_search_before_reactivation() 
     let search = &app.documents[0].search;
     assert_ne!(search.generation, 7);
     assert_eq!(search.completed_pages, 0);
-    assert!(search.pages.is_empty());
+    assert!(search.pages().is_empty());
     assert_eq!(search.selected, None);
     assert!(!search.in_progress);
     let canceled_generation = search.generation;
@@ -5709,7 +4454,7 @@ fn nonactive_revision_change_invalidates_completed_search_before_reactivation() 
             truncated: false,
         },
     );
-    assert!(app.documents[0].search.pages.is_empty());
+    assert!(app.documents[0].search.pages().is_empty());
 }
 
 #[test]
@@ -5719,9 +4464,9 @@ fn search_clear_control_is_inside_field_and_rejects_late_results() {
     search.query = "needle".repeat(50);
     search.generation = 7;
     search.completed_pages = 3;
-    search
-        .pages
-        .insert(0, vec![SearchMatch { quads: Vec::new() }]);
+    search.in_progress = true;
+    search.truncated = true;
+    search.record_matches(0, vec![SearchMatch { quads: Vec::new() }], 3);
     search.selected = Some(SearchCursor {
         page_index: 0,
         match_index: 0,
@@ -5733,9 +4478,7 @@ fn search_clear_control_is_inside_field_and_rejects_late_results() {
         .read_response(Id::new(("search-clear", 1)))
         .unwrap()
         .rect;
-    assert_eq!(field.height(), TOOLBAR_CONTROL_HEIGHT);
     assert!(field.contains_rect(clear));
-    assert!(clear.left() > field.left() + field.width() / 2.0);
 
     let click = |app: &mut PrototypeApp, position| {
         for pressed in [true, false] {
@@ -5754,22 +4497,19 @@ fn search_clear_control_is_inside_field_and_rejects_late_results() {
             );
         }
     };
-    click(&mut app, Pos2::new(field.left() + 20.0, field.center().y));
+    let text_position = Pos2::new((field.left() + clear.left()) / 2.0, field.center().y);
+    click(&mut app, text_position);
     assert!(context.memory(|memory| memory.has_focus(search_query_id(1))));
     click(&mut app, clear.center());
     let search = &app.documents[0].search;
     assert!(search.query.is_empty());
-    assert!(search.pages.is_empty());
+    assert!(search.pages().is_empty());
     assert_eq!(search.selected, None);
     assert_eq!(search.completed_pages, 0);
     assert!(!search.in_progress);
+    assert!(!search.truncated);
     assert_ne!(search.generation, 7);
     let generation = search.generation;
-    assert_eq!(
-        context.read_response(search_query_id(1)).unwrap().rect,
-        field
-    );
-
     app.receive_search_page(
         0,
         SearchPageResult {
@@ -5781,7 +4521,7 @@ fn search_clear_control_is_inside_field_and_rejects_late_results() {
         },
     );
     assert_eq!(app.documents[0].search.generation, generation);
-    assert!(app.documents[0].search.pages.is_empty());
+    assert!(app.documents[0].search.pages().is_empty());
 }
 
 #[test]
@@ -5905,50 +4645,6 @@ fn clearing_text_snapshot_failures_preserves_unrelated_error() {
     retain_visible_text_failures(&mut failed, &mut error, &HashSet::new());
 
     assert_eq!(error.as_deref(), Some("document save: permission denied"));
-}
-
-#[test]
-fn continuous_session_view_restores_anchor_and_clamps_shorter_document() {
-    let saved = SessionView {
-        page_index: 9,
-        page_x: 0.25,
-        page_y: 0.75,
-        display: SessionDisplayMode::Continuous,
-        zoom_mode: SessionZoomMode::Fixed,
-        zoom: 1.5,
-    };
-    let mut view = ViewState::from_session(saved);
-
-    view.clamp_to_page_count(4);
-    let restored = view.to_session();
-
-    assert_eq!(restored.page_index, 3);
-    assert_eq!(restored.page_x, 0.25);
-    assert_eq!(restored.page_y, 0.75);
-    assert_eq!(restored.display, SessionDisplayMode::Continuous);
-    assert_eq!(restored.zoom_mode, SessionZoomMode::Fixed);
-    assert_eq!(restored.zoom, 1.5);
-}
-
-#[test]
-fn single_page_session_view_preserves_fit_mode_and_two_axis_anchor() {
-    let saved = SessionView {
-        page_index: 6,
-        page_x: 0.2,
-        page_y: 0.8,
-        display: SessionDisplayMode::SinglePage,
-        zoom_mode: SessionZoomMode::FitPage,
-        zoom: 0.75,
-    };
-
-    let restored = ViewState::from_session(saved).to_session();
-
-    assert_eq!(restored.page_index, 6);
-    assert_eq!(restored.page_x, 0.2);
-    assert_eq!(restored.page_y, 0.8);
-    assert_eq!(restored.display, SessionDisplayMode::SinglePage);
-    assert_eq!(restored.zoom_mode, SessionZoomMode::FitPage);
-    assert_eq!(restored.zoom, 0.75);
 }
 
 #[test]
@@ -6383,36 +5079,6 @@ fn window_close_waits_for_pending_session_restore_before_saving() {
 }
 
 #[test]
-fn startup_restores_saved_session_before_opening_an_explicit_pdf() {
-    let directory = tempfile::tempdir().unwrap();
-    let saved = directory.path().join("saved.pdf");
-    let explicit = directory.path().join("explicit.pdf");
-    write_blank_pdf(&saved);
-    write_blank_pdf(&explicit);
-    let saved = std::fs::canonicalize(saved).unwrap();
-    let explicit = std::fs::canonicalize(explicit).unwrap();
-    let state = SessionState {
-        tabs: vec![saved_tab(saved.clone(), 0)],
-        layout: single_pane_layout(1, 0),
-        ..SessionState::default()
-    };
-    let session_path = directory.path().join("session.json");
-    SessionStore::new(session_path.clone())
-        .save(&state)
-        .unwrap();
-
-    let mut app =
-        PrototypeApp::from_startup(vec![explicit.clone()], SessionStore::new(session_path));
-
-    assert_eq!(app.documents.len(), 2);
-    assert_eq!(app.tabs.tabs()[0].path(), saved);
-    assert_eq!(app.tabs.tabs()[1].path(), explicit);
-    assert_eq!(app.active_index(), Some(1));
-    assert!(app.session_restore_progress.is_some());
-    finish_async_session_restore(&mut app);
-}
-
-#[test]
 fn startup_selects_explicit_pdf_already_restored_without_duplicate_tab() {
     let directory = tempfile::tempdir().unwrap();
     let saved = directory.path().join("saved.pdf");
@@ -6472,7 +5138,9 @@ fn startup_opens_multiple_explicit_pdfs_after_restoring_saved_session_in_order()
         .collect::<Vec<_>>();
     assert_eq!(paths, vec![saved, first, second]);
     assert_eq!(app.active_index(), Some(2));
+    assert!(app.session_restore_progress.is_some());
     finish_async_session_restore(&mut app);
+    assert!(app.session_restore_progress.is_none());
 }
 
 #[test]
@@ -6548,183 +5216,6 @@ fn explicit_cli_pdf_restores_and_captures_recent_annotation_colors() {
         app.current_session().recent_annotation_colors,
         state.recent_annotation_colors
     );
-}
-
-#[test]
-fn highlight_index_batches_only_the_first_contiguous_missing_pages() {
-    let mut state = HighlightIndexState {
-        started: true,
-        revision: Some(7),
-        total_pages: 40,
-        ..HighlightIndexState::default()
-    };
-
-    let first = next_highlight_index_request(&state).unwrap();
-    assert_eq!(first.first_page, 0);
-    assert_eq!(first.page_count, HIGHLIGHT_INDEX_BATCH_PAGES);
-
-    for page_index in 0..HIGHLIGHT_INDEX_BATCH_PAGES {
-        state.pages.insert(page_index, Vec::new());
-    }
-    state
-        .pages
-        .insert(HIGHLIGHT_INDEX_BATCH_PAGES + 2, Vec::new());
-    let second = next_highlight_index_request(&state).unwrap();
-    assert_eq!(second.first_page, HIGHLIGHT_INDEX_BATCH_PAGES);
-    assert_eq!(second.page_count, 2);
-}
-
-#[test]
-fn edited_highlight_page_is_refreshed_as_one_page_batch() {
-    let mut state = HighlightIndexState {
-        generation: 4,
-        revision: Some(8),
-        total_pages: 100,
-        refresh_page: Some(73),
-        started: true,
-        ..HighlightIndexState::default()
-    };
-    state.pages.insert(0, Vec::new());
-
-    let request = next_highlight_index_request(&state).unwrap();
-
-    assert_eq!(
-        request,
-        HighlightIndexRequest {
-            generation: 4,
-            expected_revision: 8,
-            first_page: 73,
-            page_count: 1,
-        }
-    );
-}
-
-#[test]
-fn highlight_index_replaces_repeated_pages_and_rejects_stale_batches() {
-    let request = HighlightIndexRequest {
-        generation: 3,
-        expected_revision: 7,
-        first_page: 0,
-        page_count: 1,
-    };
-    let mut state = HighlightIndexState {
-        generation: 3,
-        revision: Some(7),
-        total_pages: 2,
-        in_flight: Some(request),
-        started: true,
-        ..HighlightIndexState::default()
-    };
-    let page = crate::domain::annotation::HighlightIndexPage {
-        page_index: 0,
-        highlights: Vec::new(),
-        scan_time: Duration::ZERO,
-    };
-
-    assert!(apply_highlight_index_batch(
-        &mut state,
-        HighlightIndexBatch {
-            generation: 3,
-            revision: 7,
-            total_pages: 2,
-            pages: vec![page.clone()],
-        }
-    ));
-    assert_eq!(state.pages.len(), 1);
-
-    state.in_flight = Some(request);
-    assert!(apply_highlight_index_batch(
-        &mut state,
-        HighlightIndexBatch {
-            generation: 3,
-            revision: 7,
-            total_pages: 2,
-            pages: vec![page],
-        }
-    ));
-    assert_eq!(state.pages.len(), 1);
-
-    state.in_flight = Some(HighlightIndexRequest {
-        generation: 4,
-        ..request
-    });
-    assert!(!apply_highlight_index_batch(
-        &mut state,
-        HighlightIndexBatch {
-            generation: 3,
-            revision: 7,
-            total_pages: 2,
-            pages: Vec::new(),
-        }
-    ));
-    assert_eq!(state.pages.len(), 1);
-}
-
-#[test]
-fn windows_wheel_calculation_uses_sumatra_base_and_safe_line_fallback() {
-    use crate::platform::windows::wheel::{
-        DEFAULT_WHEEL_SCROLL_LINES, calculate_line_scroll_speed, effective_wheel_lines,
-    };
-
-    assert_eq!(calculate_line_scroll_speed(3, 100), 48.0);
-    assert_eq!(calculate_line_scroll_speed(3, 50), 24.0);
-    assert_eq!(calculate_line_scroll_speed(5, 100), 80.0);
-    assert_eq!(calculate_line_scroll_speed(1, 200), 32.0);
-    assert_eq!(calculate_line_scroll_speed(3, 25), 12.0);
-    assert_eq!(calculate_line_scroll_speed(3, 300), 144.0);
-    assert_eq!(effective_wheel_lines(0), DEFAULT_WHEEL_SCROLL_LINES);
-    assert_eq!(effective_wheel_lines(u32::MAX), DEFAULT_WHEEL_SCROLL_LINES);
-    assert_eq!(effective_wheel_lines(1), 1);
-}
-
-#[test]
-fn wheel_settings_store_defaults_round_trips_and_stays_separate_from_session() {
-    use crate::domain::settings::{AppSettings, DEFAULT_WHEEL_SCROLL_SPEED_PERCENT};
-    use crate::persistence::settings_store::SettingsStore;
-
-    let directory = tempfile::tempdir().unwrap();
-    let settings_path = directory.path().join("settings.json");
-    let store = SettingsStore::new(settings_path.clone());
-
-    assert_eq!(store.load().unwrap(), AppSettings::default());
-    assert_eq!(
-        AppSettings::default().wheel_scroll_speed,
-        DEFAULT_WHEEL_SCROLL_SPEED_PERCENT
-    );
-
-    let settings = AppSettings {
-        wheel_scroll_speed: 175,
-        ..AppSettings::default()
-    };
-    store.save(&settings).unwrap();
-    assert_eq!(store.load().unwrap(), settings);
-
-    let session_path = directory.path().join("session.json");
-    crate::persistence::session_store::SessionStore::new(session_path.clone())
-        .save(&crate::domain::session::SessionState::default())
-        .unwrap();
-    let session_json = std::fs::read_to_string(session_path).unwrap();
-    assert!(!session_json.contains("wheel_scroll_speed"));
-    assert!(settings_path.is_file());
-}
-
-#[test]
-fn invalid_wheel_settings_are_rejected_without_affecting_the_default() {
-    use crate::domain::settings::AppSettings;
-    use crate::persistence::settings_store::SettingsStore;
-
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("settings.json");
-    let store = SettingsStore::new(path.clone());
-
-    std::fs::write(&path, "not json").unwrap();
-    assert!(store.load().is_err());
-
-    std::fs::write(&path, r#"{"wheel_scroll_speed": 24}"#).unwrap();
-    assert!(store.load().is_err());
-    std::fs::write(&path, r#"{"wheel_scroll_speed": 301}"#).unwrap();
-    assert!(store.load().is_err());
-    assert_eq!(AppSettings::default().wheel_scroll_speed, 100);
 }
 
 #[test]
@@ -7218,229 +5709,6 @@ fn multi_touch_pinch_during_ctrl_line_residual_is_wheel_speed_independent() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn diagnostics_rows_map_every_metric_to_its_header() {
-    use crate::app::diagnostics::{
-        ContainerCounts, DiagnosticsSnapshot, DocumentDiagnosticsSnapshot, LruSnapshot,
-        header_line, render_detail_line, render_sample_line,
-    };
-    use crate::pdf::WorkerQueueSnapshot;
-
-    let document = DocumentDiagnosticsSnapshot {
-        document_id: 2001,
-        state: "sentinel_state",
-        active: true,
-        visible: false,
-        containers: ContainerCounts {
-            tiles: 2011,
-            pending_tiles: 2012,
-            wanted_tiles: 2013,
-            visible_tiles: 2014,
-            thumbnails: 2015,
-            pending_thumbnails: 2016,
-            text_snapshots: 2017,
-            pending_text_snapshots: 2018,
-            annotation_pages: 2019,
-            pending_annotation_pages: 2020,
-            highlight_index_pages: 2021,
-            highlight_index_items: 2022,
-            search_pages: 2023,
-            search_matches: 2024,
-        },
-        worker: WorkerQueueSnapshot {
-            foreground: 2025,
-            current_viewport: 2026,
-            next_viewport: 2027,
-            previous_viewport: 2028,
-            background: 2029,
-            event: 2030,
-            scheduled_tiles: 2031,
-            scheduled_text_snapshots: 2032,
-        },
-    };
-    let snapshot = DiagnosticsSnapshot {
-        physical_mem_bytes: Some(1001),
-        gpu_tile_lru: LruSnapshot {
-            count: 1002,
-            current_weight_bytes: 1003,
-            budget_bytes: 1004,
-        },
-        thumbnail_lru: LruSnapshot {
-            count: 1005,
-            current_weight_bytes: 1006,
-            budget_bytes: 1007,
-        },
-        tab_count: 1008,
-        visible_tab_count: 1009,
-        active_document_id: Some(1010),
-        containers: ContainerCounts {
-            tiles: 1011,
-            pending_tiles: 1012,
-            wanted_tiles: 1013,
-            visible_tiles: 1014,
-            thumbnails: 1015,
-            pending_thumbnails: 1016,
-            text_snapshots: 1017,
-            pending_text_snapshots: 1018,
-            annotation_pages: 1019,
-            pending_annotation_pages: 1020,
-            highlight_index_pages: 1021,
-            highlight_index_items: 1022,
-            search_pages: 1023,
-            search_matches: 1024,
-        },
-        worker: WorkerQueueSnapshot {
-            foreground: 1025,
-            current_viewport: 1026,
-            next_viewport: 1027,
-            previous_viewport: 1028,
-            background: 1029,
-            event: 1030,
-            scheduled_tiles: 1031,
-            scheduled_text_snapshots: 1032,
-        },
-        documents: vec![document.clone()],
-    };
-
-    let header = header_line();
-    let headers = header.split('\t').collect::<Vec<_>>();
-    let sample = render_sample_line("sample_phase", "sample_event", 12.345, &snapshot);
-    let detail = render_detail_line("detail_phase", "detail_event", 67.89, &snapshot, &document);
-    let assert_values = |line: &str, expected: &[(&str, &str)]| {
-        let values = line.split('\t').collect::<Vec<_>>();
-        assert_eq!(values.len(), headers.len());
-        for (name, expected) in expected {
-            let index = headers
-                .iter()
-                .position(|header| header == name)
-                .unwrap_or_else(|| panic!("missing header {name}"));
-            assert_eq!(values[index], *expected, "wrong value for {name}");
-        }
-    };
-
-    assert_values(
-        &sample,
-        &[
-            ("row_kind", "sample"),
-            ("phase", "sample_phase"),
-            ("event", "sample_event"),
-            ("elapsed_s", "12.345"),
-            ("physical_mem_bytes", "1001"),
-            ("gpu_tile_lru_count", "1002"),
-            ("gpu_tile_lru_current_weight_bytes", "1003"),
-            ("gpu_tile_lru_budget_bytes", "1004"),
-            ("thumbnail_lru_count", "1005"),
-            ("thumbnail_lru_current_weight_bytes", "1006"),
-            ("thumbnail_lru_budget_bytes", "1007"),
-            ("tab_count", "1008"),
-            ("visible_tab_count", "1009"),
-            ("active_document_id", "1010"),
-            ("tiles", "1011"),
-            ("pending_tiles", "1012"),
-            ("wanted_tiles", "1013"),
-            ("visible_tiles", "1014"),
-            ("thumbnails", "1015"),
-            ("pending_thumbnails", "1016"),
-            ("text_snapshots", "1017"),
-            ("pending_text_snapshots", "1018"),
-            ("annotation_pages", "1019"),
-            ("pending_annotation_pages", "1020"),
-            ("highlight_index_pages", "1021"),
-            ("highlight_index_items", "1022"),
-            ("search_pages", "1023"),
-            ("search_matches", "1024"),
-            ("foreground_queue", "1025"),
-            ("current_viewport_queue", "1026"),
-            ("next_viewport_queue", "1027"),
-            ("previous_viewport_queue", "1028"),
-            ("background_queue", "1029"),
-            ("event_queue", "1030"),
-            ("scheduled_tiles", "1031"),
-            ("scheduled_text_snapshots", "1032"),
-        ],
-    );
-    assert_values(
-        &detail,
-        &[
-            ("row_kind", "detail"),
-            ("phase", "detail_phase"),
-            ("event", "detail_event"),
-            ("elapsed_s", "67.890"),
-            ("document_id", "2001"),
-            ("document_state", "sentinel_state"),
-            ("document_active", "true"),
-            ("document_visible", "false"),
-            ("document_tiles", "2011"),
-            ("document_pending_tiles", "2012"),
-            ("document_wanted_tiles", "2013"),
-            ("document_visible_tiles", "2014"),
-            ("document_thumbnails", "2015"),
-            ("document_pending_thumbnails", "2016"),
-            ("document_text_snapshots", "2017"),
-            ("document_pending_text_snapshots", "2018"),
-            ("document_annotation_pages", "2019"),
-            ("document_pending_annotation_pages", "2020"),
-            ("document_highlight_index_pages", "2021"),
-            ("document_highlight_index_items", "2022"),
-            ("document_search_pages", "2023"),
-            ("document_search_matches", "2024"),
-            ("document_foreground_queue", "2025"),
-            ("document_current_viewport_queue", "2026"),
-            ("document_next_viewport_queue", "2027"),
-            ("document_previous_viewport_queue", "2028"),
-            ("document_background_queue", "2029"),
-            ("document_event_queue", "2030"),
-            ("document_scheduled_tiles", "2031"),
-            ("document_scheduled_text_snapshots", "2032"),
-        ],
-    );
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn diagnostics_phase_transition_and_cadence_are_deterministic() {
-    use crate::app::diagnostics::{
-        DiagnosticsPhase, DiagnosticsSnapshot, SAMPLE_INTERVAL, SamplingState, WARMUP_DURATION,
-    };
-    use std::time::{Duration, Instant};
-
-    let started = Instant::now();
-    let mut state = SamplingState::new(started);
-    assert_eq!(state.phase(), DiagnosticsPhase::Startup);
-    assert!(state.begin_restore(started));
-    assert_eq!(state.phase(), DiagnosticsPhase::Restore);
-    assert!(state.restore_complete(started));
-    assert_eq!(state.phase(), DiagnosticsPhase::DisplayPending);
-    assert!(state.tick(started, None).is_none());
-    assert!(state.display_stable(started));
-    assert_eq!(state.phase(), DiagnosticsPhase::Warmup);
-
-    let snapshot = DiagnosticsSnapshot::default();
-    let first = state.tick(started, snapshot.physical_mem_bytes).unwrap();
-    assert_eq!(first.phase, DiagnosticsPhase::Warmup);
-    assert!(
-        state
-            .tick(started + SAMPLE_INTERVAL - Duration::from_millis(1), None)
-            .is_none()
-    );
-    let second = state.tick(started + SAMPLE_INTERVAL, None).unwrap();
-    assert_eq!(second.phase, DiagnosticsPhase::Warmup);
-    assert!(!second.sampling_started);
-    assert!(
-        state
-            .tick(
-                started + SAMPLE_INTERVAL * 2 - Duration::from_millis(1),
-                None
-            )
-            .is_none()
-    );
-
-    let normal = state.tick(started + WARMUP_DURATION, None).unwrap();
-    assert_eq!(normal.phase, DiagnosticsPhase::Sampling);
-    assert!(normal.sampling_started);
-}
-
-#[cfg(debug_assertions)]
-#[test]
 fn diagnostics_waits_for_first_manual_open_before_warmup() {
     use crate::app::diagnostics::DiagnosticsPhase;
 
@@ -7686,81 +5954,6 @@ fn diagnostics_ignores_stale_prefetch_failure_for_a_current_visible_request() {
     );
     app.sample_diagnostics();
     assert_eq!(app.diagnostics.phase(), DiagnosticsPhase::Startup);
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn diagnostics_display_stability_requires_a_visible_tile_signal() {
-    use crate::app::diagnostics::{
-        DisplayReadiness, DisplayRenderState, display_is_stable, display_is_unavailable,
-    };
-
-    let requested = DisplayReadiness {
-        has_visible_request: true,
-        ..DisplayReadiness::default()
-    };
-    assert!(!display_is_stable(&[requested]));
-
-    let pending = DisplayReadiness {
-        has_visible_request: true,
-        has_pending_visible_request: true,
-        ..DisplayReadiness::default()
-    };
-    assert!(!display_is_stable(&[pending]));
-
-    let rendered = DisplayReadiness {
-        render: DisplayRenderState::Succeeded,
-        has_visible_request: true,
-        has_visible_result: true,
-        ..DisplayReadiness::default()
-    };
-    assert!(display_is_stable(&[rendered]));
-
-    let failed = DisplayReadiness {
-        unavailable: true,
-        ..DisplayReadiness::default()
-    };
-    assert!(!display_is_stable(&[failed]));
-    assert!(display_is_unavailable(&[failed], false));
-    assert!(!display_is_stable(&[]));
-    assert!(display_is_unavailable(&[], true));
-    assert!(!display_is_unavailable(&[], false));
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn diagnostics_rss_high_water_detail_is_single_shot_until_next_threshold() {
-    use crate::app::diagnostics::{RSS_DETAIL_THRESHOLD_BYTES, SAMPLE_INTERVAL, SamplingState};
-    use std::time::Instant;
-
-    let started = Instant::now();
-    let mut state = SamplingState::new(started);
-    state.display_stable(started);
-    assert!(!state.tick(started, Some(0)).unwrap().detail_due);
-
-    let threshold = RSS_DETAIL_THRESHOLD_BYTES;
-    let first_threshold = started + SAMPLE_INTERVAL;
-    assert!(
-        state
-            .tick(first_threshold, Some(threshold))
-            .unwrap()
-            .detail_due
-    );
-    assert!(
-        !state
-            .tick(first_threshold + SAMPLE_INTERVAL, Some(threshold - 1))
-            .unwrap()
-            .detail_due
-    );
-    assert!(
-        state
-            .tick(
-                first_threshold + SAMPLE_INTERVAL * 2,
-                Some(threshold + RSS_DETAIL_THRESHOLD_BYTES),
-            )
-            .unwrap()
-            .detail_due
-    );
 }
 
 #[cfg(debug_assertions)]

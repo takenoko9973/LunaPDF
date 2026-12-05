@@ -142,6 +142,13 @@ pub(crate) struct DocumentVersion {
     pub(crate) modified: SystemTime,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PageAnchor {
+    pub(crate) page_index: usize,
+    pub(crate) page_x_fraction: f32,
+    pub(crate) page_y_fraction: f32,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct HighlightRequest {
     pub(crate) page_index: usize,
