@@ -52,7 +52,7 @@ ScrollAreaが確定した実際の可視サイズから上限を計算し、保�
 
 ## 関連テスト
 
-[src/app/tests.rs](../../src/app/tests.rs) の `arrow_navigation` で始まるテストは、合成入力をウィジェット経路に渡して操作を確認する。実行対象は `cargo test --locked --bin lunapdf arrow_navigation` で選べる。
+[src/app/tests/navigation.rs](../../src/app/tests/navigation.rs) の `arrow_navigation` で始まるテストは、合成入力をウィジェット経路に渡して操作を確認する。実行対象は `cargo test --locked --bin lunapdf arrow_navigation` で選べる。
 
 | 観点 | テスト宣言の例 |
 | --- | --- |

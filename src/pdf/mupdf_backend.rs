@@ -2170,6 +2170,7 @@ mod tests {
     #[cfg(windows)]
     use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN};
 
+    use crate::pdf::test_support::write_blank_pdf;
     use mupdf::pdf::Encryption;
     use mupdf::shape::{Shape, TextOptions};
     use mupdf::{DestinationKind, Size};
@@ -2541,7 +2542,7 @@ mod tests {
     fn readonly_file_reports_readonly_highlight_capability() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("readonly.pdf");
-        write_blank_pdf_for_test(&path);
+        write_blank_pdf(&path);
 
         let original_permissions = fs::metadata(&path).unwrap().permissions();
         let mut permissions = original_permissions.clone();
@@ -2558,12 +2559,6 @@ mod tests {
         // 元のモードまたは属性を復元することで、上記の権限チェックを弱めずに一時ファイルの
         // クリーンアップを移植可能に保つ。
         fs::set_permissions(path, original_permissions).unwrap();
-    }
-
-    fn write_blank_pdf_for_test(path: &Path) {
-        let mut document = PdfDocument::new();
-        let _page = document.new_page(Size::new(300.0, 400.0)).unwrap();
-        document.save(path.to_str().unwrap()).unwrap();
     }
 
     #[test]
@@ -3312,7 +3307,7 @@ mod tests {
     fn stale_or_wrong_annotation_identity_is_rejected_without_dirtying_document() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("reject-stale-annotation.pdf");
-        write_blank_pdf_for_test(&path);
+        write_blank_pdf(&path);
         let mut backend = MuPdfBackend::open(path).unwrap();
 
         let missing = AnnotationId {
@@ -3457,7 +3452,7 @@ mod tests {
     fn undo_rejects_non_latest_edit_and_preserves_history_order() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("undo-order.pdf");
-        write_blank_pdf_for_test(&path);
+        write_blank_pdf(&path);
         let mut backend = MuPdfBackend::open(path).unwrap();
         let first = backend
             .create_highlight(
@@ -3609,11 +3604,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("redacted.pdf");
         let path_text = path.to_str().unwrap();
-        {
-            let mut document = PdfDocument::new();
-            let _page = document.new_page(Size::new(300.0, 400.0)).unwrap();
-            document.save(path_text).unwrap();
-        }
+        write_blank_pdf(&path);
 
         let original_mode = fs::metadata(&path).unwrap().permissions();
         let mut backend = MuPdfBackend::open(path.clone()).unwrap();
@@ -3671,7 +3662,7 @@ mod tests {
     fn recovery_state_forces_full_rewrite_even_when_mupdf_reports_incremental() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("memory-recovery.pdf");
-        write_blank_pdf_for_test(&path);
+        write_blank_pdf(&path);
         let bytes = fs::read(&path).unwrap();
         let recovery = PdfDocument::from_bytes(&bytes).unwrap();
         let mut backend = MuPdfBackend::open(path).unwrap();
@@ -3689,12 +3680,7 @@ mod tests {
     fn externally_replaced_pdf_is_not_overwritten_by_save() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("external-change.pdf");
-        let path_text = path.to_str().unwrap();
-        {
-            let mut document = PdfDocument::new();
-            let _page = document.new_page(Size::new(300.0, 400.0)).unwrap();
-            document.save(path_text).unwrap();
-        }
+        write_blank_pdf(&path);
         let mut backend = MuPdfBackend::open(path.clone()).unwrap();
         backend
             .create_highlight(
@@ -3722,14 +3708,14 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let original = directory.path().join("original.pdf");
         let renamed = directory.path().join("renamed.pdf");
-        write_blank_pdf_for_test(&original);
+        write_blank_pdf(&original);
         let mut backend = MuPdfBackend::open(original.clone()).unwrap();
         std::fs::rename(&original, &renamed).unwrap();
 
         backend.rebind_path(renamed.clone()).unwrap();
         assert_eq!(backend.info().unwrap().path, renamed);
 
-        write_blank_pdf_for_test(&original);
+        write_blank_pdf(&original);
         assert!(backend.rebind_path(original).is_err());
     }
 
@@ -3738,7 +3724,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let original = directory.path().join("rename-content-original.pdf");
         let renamed = directory.path().join("rename-content-renamed.pdf");
-        write_blank_pdf_for_test(&original);
+        write_blank_pdf(&original);
         let mut backend = MuPdfBackend::open(original).unwrap();
         let old_version = backend.info().unwrap().version;
         fs::rename(
@@ -3760,7 +3746,7 @@ mod tests {
     fn reload_failure_keeps_old_info_and_corrupt_to_valid_reloads() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("reload-corrupt-valid.pdf");
-        write_blank_pdf_for_test(&path);
+        write_blank_pdf(&path);
         let mut backend = MuPdfBackend::open(path.clone()).unwrap();
         let old_info = backend.info().unwrap();
 
@@ -3770,7 +3756,7 @@ mod tests {
         assert_eq!(preserved.version, old_info.version);
         assert_eq!(preserved.page_bounds, old_info.page_bounds);
 
-        write_blank_pdf_for_test(&path);
+        write_blank_pdf(&path);
         let recovered = backend.reload(path).unwrap();
         assert_eq!(recovered.page_bounds.len(), old_info.page_bounds.len());
         assert_ne!(recovered.version, old_info.version);
@@ -3780,7 +3766,7 @@ mod tests {
     fn zero_byte_reload_and_disappear_recreate_preserve_the_old_document() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("reload-transient.pdf");
-        write_blank_pdf_for_test(&path);
+        write_blank_pdf(&path);
         let mut backend = MuPdfBackend::open(path.clone()).unwrap();
         let old_info = backend.info().unwrap();
 
@@ -3789,7 +3775,7 @@ mod tests {
         assert_eq!(backend.info().unwrap().version, old_info.version);
 
         fs::remove_file(&path).unwrap();
-        write_blank_pdf_for_test(&path);
+        write_blank_pdf(&path);
         assert_ne!(read_document_version(&path).unwrap(), old_info.version);
         assert_eq!(backend.info().unwrap().version, old_info.version);
     }
@@ -3799,7 +3785,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("save-as-source.pdf");
         let destination = directory.path().join("save-as-copy.pdf");
-        write_blank_pdf_for_test(&source);
+        write_blank_pdf(&source);
         let source_before = fs::read(&source).unwrap();
         let mut backend = MuPdfBackend::open(source.clone()).unwrap();
         backend
@@ -3833,7 +3819,7 @@ mod tests {
     fn self_save_synchronizes_version_without_an_external_reload() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("self-save-sync.pdf");
-        write_blank_pdf_for_test(&source);
+        write_blank_pdf(&source);
         let mut backend = MuPdfBackend::open(source.clone()).unwrap();
         backend
             .create_highlight(
@@ -3861,8 +3847,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("save-as-cas-source.pdf");
         let destination = directory.path().join("save-as-cas-destination.pdf");
-        write_blank_pdf_for_test(&source);
-        write_blank_pdf_for_test(&destination);
+        write_blank_pdf(&source);
+        write_blank_pdf(&destination);
         let backend = MuPdfBackend::open(source).unwrap();
         let expected = read_document_version(&destination).unwrap();
         let external = b"third party destination";
@@ -3880,7 +3866,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("save-as-hardlink-source.pdf");
         let destination = directory.path().join("save-as-hardlink-destination.pdf");
-        write_blank_pdf_for_test(&source);
+        write_blank_pdf(&source);
         fs::hard_link(&source, &destination).unwrap();
         let backend = MuPdfBackend::open(source).unwrap();
 
@@ -3897,7 +3883,7 @@ mod tests {
     fn version_check_before_replace_preserves_external_bytes_and_cleans_temp() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("external-before-replace.pdf");
-        write_blank_pdf_for_test(&path);
+        write_blank_pdf(&path);
         let backend = MuPdfBackend::open(path.clone()).unwrap();
         let expected_version = backend.version;
         let named_temp = TempFileBuilder::new()
@@ -3932,7 +3918,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("callback.pdf");
         #[cfg(not(windows))]
-        write_blank_pdf_for_test(&path);
+        write_blank_pdf(&path);
         #[cfg(windows)]
         let original_attributes = {
             use std::io::Write as _;
@@ -3963,7 +3949,7 @@ mod tests {
             .tempfile_in(directory.path())
             .unwrap();
         let temp_path = named_temp.into_temp_path();
-        write_blank_pdf_for_test(&temp_path);
+        write_blank_pdf(&temp_path);
         let mut callback_called = false;
         persist_temp_if_current(temp_path, &path, expected_version, || {
             callback_called = true;
@@ -3988,7 +3974,7 @@ mod tests {
     fn pre_replace_verification_failure_keeps_original_and_cleans_temp() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("verification-failure.pdf");
-        write_blank_pdf_for_test(&path);
+        write_blank_pdf(&path);
         let original_bytes = fs::read(&path).unwrap();
         let named_temp = TempFileBuilder::new()
             .prefix(".lunapdf-")
@@ -3996,7 +3982,7 @@ mod tests {
             .tempfile_in(directory.path())
             .unwrap();
         let temp_path = named_temp.into_temp_path();
-        write_blank_pdf_for_test(&temp_path);
+        write_blank_pdf(&temp_path);
         let temporary_document = PdfDocument::open(temp_path.to_str().unwrap()).unwrap();
 
         let error = verify_saved_document(&temporary_document, 1, 1, &[]).unwrap_err();
@@ -4017,12 +4003,7 @@ mod tests {
     fn invalid_page_or_scale_is_rejected_at_adapter_boundary() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("bounds.pdf");
-        let path_text = path.to_str().unwrap();
-        {
-            let mut document = PdfDocument::new();
-            let _page = document.new_page(Size::new(300.0, 400.0)).unwrap();
-            document.save(path_text).unwrap();
-        }
+        write_blank_pdf(&path);
         let mut backend = MuPdfBackend::open(path).unwrap();
 
         assert!(backend.render_tile(tile_request(1, 1.0, 0, 0)).is_err());

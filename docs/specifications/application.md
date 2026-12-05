@@ -22,7 +22,7 @@ Windows インストーラーは PDF の「プログラムから開く」候補�
 
 確認箇所：[src/main.rs](../../src/main.rs) の pdf_paths_from_args、[src/app.rs](../../src/app.rs) の pick_pdf_and_open、open_document_with_intent、handle_dropped_files、receive_external_open_events、[src/platform/windows/single_instance.rs](../../src/platform/windows/single_instance.rs)。配布設定は上記 Windows/Linux の資料を参照。
 
-既存テスト宣言：[src/app/tests.rs](../../src/app/tests.rs) の startup_opens_multiple_explicit_pdfs_after_restoring_saved_session_in_order、startup_opens_explicit_pdf_without_restoring_when_session_restore_is_disabled、external_open_request_uses_the_existing_tab_path_for_multiple_pdfs。
+既存テスト宣言：[src/app/tests/session_close.rs](../../src/app/tests/session_close.rs) の startup_opens_multiple_explicit_pdfs_after_restoring_saved_session_in_order、startup_opens_explicit_pdf_without_restoring_when_session_restore_is_disabled、external_open_request_uses_the_existing_tab_path_for_multiple_pdfs。
 
 ## 3. タブとワークスペース
 
@@ -34,7 +34,7 @@ Windows インストーラーは PDF の「プログラムから開く」候補�
 
 確認箇所：[src/domain/tabs.rs](../../src/domain/tabs.rs) の create_split、reorder_single、reorder_split、[src/ui/workspace.rs](../../src/ui/workspace.rs) の split_rects、[src/ui/tabs.rs](../../src/ui/tabs.rs) の show_tab_bar、paint_tab_drag_preview、[src/app.rs](../../src/app.rs) の tab_bar、close_tab、restore_closed_tab。
 
-既存テスト宣言：[src/app/tests.rs](../../src/app/tests.rs) の split_keeps_both_selected_documents_visible_while_focus_changes、ctrl_tab_treats_a_split_set_as_one_display_entry、closed_tabs_reopen_in_lifo_order_with_saved_view_and_shortcut、startup_restores_shared_order_split_focus_direction_and_ratio。
+既存テスト宣言：[src/app/tests/navigation.rs](../../src/app/tests/navigation.rs) の split_keeps_both_selected_documents_visible_while_focus_changes、ctrl_tab_treats_a_split_set_as_one_display_entry、[src/app/tests/session_close.rs](../../src/app/tests/session_close.rs) の closed_tabs_reopen_in_lifo_order_with_saved_view_and_shortcut、startup_restores_shared_order_split_focus_direction_and_ratio。
 
 ## 4. ページ表示、移動、ズーム
 
@@ -50,7 +50,7 @@ Windows インストーラーは PDF の「プログラムから開く」候補�
 
 確認箇所：[src/app/navigation.rs](../../src/app/navigation.rs) の DisplayMode、ZoomMode、ViewState、ViewState::with_defaults、ArrowNavigationState、single_page_wheel_steps、[src/app.rs](../../src/app.rs) の handle_shortcuts、handle_arrow_navigation、move_page、update_fit_zoom、continuous_view、single_page_view、active_text_input_id、set_default_display_mode、set_default_zoom_mode、DocumentTab::new_with_defaults。
 
-既存テスト宣言：[src/app/navigation.rs](../../src/app/navigation.rs) の page_input_accepts_only_one_based_in_range_numbers、display_mode_roundtrip_preserves_page_and_normalized_position、single_page_wheel_ignores_control_horizontal_and_outside_input、single_page_wheel_does_not_cross_document_boundaries、[src/app/tests.rs](../../src/app/tests.rs) の fit_page_zoom_recalculates_after_window_resize、single_page_view_line_wheel_navigates_pages_and_respects_boundaries、display_defaults_apply_to_each_new_document_without_changing_existing_tabs、restored_and_reopened_documents_use_saved_views_over_display_defaults。
+既存テスト宣言：[src/app/navigation.rs](../../src/app/navigation.rs) の page_input_accepts_only_one_based_in_range_numbers、display_mode_roundtrip_preserves_page_and_normalized_position、single_page_wheel_ignores_control_horizontal_and_outside_input、single_page_wheel_does_not_cross_document_boundaries、[src/app/tests/rendering.rs](../../src/app/tests/rendering.rs) の fit_page_zoom_recalculates_after_window_resize、[src/app/tests/navigation.rs](../../src/app/tests/navigation.rs) の single_page_view_line_wheel_navigates_pages_and_respects_boundaries、[src/app/tests/settings.rs](../../src/app/tests/settings.rs) の display_defaults_apply_to_each_new_document_without_changing_existing_tabs、restored_and_reopened_documents_use_saved_views_over_display_defaults。
 
 ## 5. マウス操作、パン、自動スクロール
 
@@ -64,7 +64,7 @@ PDF の空白部分またはページ外の背景を左ドラッグすると、�
 
 確認箇所：[src/app/navigation.rs](../../src/app/navigation.rs) の update_autoscroll、autoscroll_velocity、[src/ui/viewport.rs](../../src/ui/viewport.rs) の PageViewport、[src/app.rs](../../src/app.rs) の set_wheel_scroll_speed、continuous_view、single_page_view、[src/domain/settings.rs](../../src/domain/settings.rs) の AppSettings。
 
-既存テスト宣言：[src/app/navigation.rs](../../src/app/navigation.rs) の single_page_wheel_ignores_control_horizontal_and_outside_input、autoscroll_is_active_only_between_start_and_stop_clicks、autoscroll_queues_an_offset_only_when_it_can_move、focus_loss_stops_active_autoscroll、[src/persistence/settings_store.rs](../../src/persistence/settings_store.rs) の wheel_settings_store_defaults_round_trips_and_stays_separate_from_session、[src/app/tests.rs](../../src/app/tests.rs) の wheel_speed_changes_normal_line_scroll_without_changing_point_input、stopped_autoscroll_uses_the_idle_repaint_interval、[src/ui/viewport.rs](../../src/ui/viewport.rs) の gray_background_click_clears_and_drag_pans_in_two_axes。
+既存テスト宣言：[src/app/navigation.rs](../../src/app/navigation.rs) の single_page_wheel_ignores_control_horizontal_and_outside_input、autoscroll_is_active_only_between_start_and_stop_clicks、autoscroll_queues_an_offset_only_when_it_can_move、focus_loss_stops_active_autoscroll、[src/persistence/settings_store.rs](../../src/persistence/settings_store.rs) の wheel_settings_store_defaults_round_trips_and_stays_separate_from_session、[src/app/tests/settings.rs](../../src/app/tests/settings.rs) の wheel_speed_changes_normal_line_scroll_without_changing_point_input、[src/app/tests/navigation.rs](../../src/app/tests/navigation.rs) の stopped_autoscroll_uses_the_idle_repaint_interval、[src/ui/viewport.rs](../../src/ui/viewport.rs) の gray_background_click_clears_and_drag_pans_in_two_axes。
 
 ### PDF 内のリンク
 
@@ -78,7 +78,7 @@ PDF 内のリンクにポインターを合わせると、リンク領域を薄�
 
 確認箇所：[src/pdf/mupdf_backend.rs](../../src/pdf/mupdf_backend.rs) の load_text_snapshot、link_annotation_http_url、[src/ui/viewport.rs](../../src/ui/viewport.rs) の PageViewport::interact_at、[src/app.rs](../../src/app.rs) の continuous_view、single_page_view、activate_page_link、[src/platform/mod.rs](../../src/platform/mod.rs) の external_http_url、open_external_url。
 
-既存テスト宣言：[src/pdf/mupdf_backend.rs](../../src/pdf/mupdf_backend.rs) の text_snapshot_extracts_only_http_urls_and_in_range_internal_links、[src/ui/viewport.rs](../../src/ui/viewport.rs) の pdf_link_hover_highlights_the_quad_and_prioritizes_the_destination_tooltip、pdf_link_activates_only_on_an_undragged_click_released_on_the_same_link、[src/app/tests.rs](../../src/app/tests.rs) の pdf_external_link_uses_url_opener_and_displays_errors_in_both_views、pdf_internal_link_jumps_in_the_clicked_split_pane_in_both_views、[src/platform/mod.rs](../../src/platform/mod.rs) の external_url_opener_rejects_unsupported_schemes_and_control_characters。
+既存テスト宣言：[src/pdf/mupdf_backend.rs](../../src/pdf/mupdf_backend.rs) の text_snapshot_extracts_only_http_urls_and_in_range_internal_links、[src/ui/viewport.rs](../../src/ui/viewport.rs) の pdf_link_hover_highlights_the_quad_and_prioritizes_the_destination_tooltip、pdf_link_activates_only_on_an_undragged_click_released_on_the_same_link、[src/app/tests/navigation.rs](../../src/app/tests/navigation.rs) の pdf_external_link_uses_url_opener_and_displays_errors_in_both_views、pdf_internal_link_jumps_in_the_clicked_split_pane_in_both_views、[src/platform/mod.rs](../../src/platform/mod.rs) の external_url_opener_rejects_unsupported_schemes_and_control_characters。
 
 ## 6. 検索と IME
 
@@ -90,7 +90,7 @@ PDF 内のリンクにポインターを合わせると、リンク領域を薄�
 
 確認箇所：[src/domain/search.rs](../../src/domain/search.rs) の SearchState::needs_restart、SearchState::receive_page、next_search_match、search_match_anchor、[src/app/search.rs](../../src/app/search.rs) の begin_search、navigate_search、receive_search_page、[src/app.rs](../../src/app.rs) の検索欄描画と Event::Ime 処理。
 
-既存テスト宣言：[src/app/tests.rs](../../src/app/tests.rs) の search_text_edit_enter_navigates_matches_without_restarting、search_text_edit_enter_ignores_zero_matches_and_ime_confirmation、completed_search_survives_wheel_focus_and_repaint_but_partial_search_restarts、search_clear_control_is_inside_field_and_rejects_late_results。
+既存テスト宣言：[src/app/tests/search.rs](../../src/app/tests/search.rs) の search_text_edit_enter_navigates_matches_without_restarting、search_text_edit_enter_ignores_zero_matches_and_ime_confirmation、completed_search_survives_wheel_focus_and_repaint_but_partial_search_restarts、search_clear_control_is_inside_field_and_rejects_late_results。
 
 ## 7. テキスト選択、ハイライト、Undo
 
@@ -114,7 +114,7 @@ PDF 上のテキスト範囲を選択してコピーし、選択範囲からハ�
 
 確認箇所：[src/app.rs](../../src/app.rs) の save、save_conflicted_document_as、close_tab、apply_close_decision、handle_window_close、finalize_session_and_close、[src/pdf/mupdf_backend.rs](../../src/pdf/mupdf_backend.rs) の save、save_as、[src/domain/lifecycle.rs](../../src/domain/lifecycle.rs) の external_poll_action、external_replacement_action。
 
-既存テスト宣言：[src/pdf/mupdf_backend.rs](../../src/pdf/mupdf_backend.rs) の externally_replaced_pdf_is_not_overwritten_by_save、save_as_verifies_temp_copy_and_keeps_source_unchanged、[src/app/tests.rs](../../src/app/tests.rs) の saved_as_completion_keeps_edit_copy_and_external_source_reachable、queued_save_blocks_close_until_document_returns_clean、settings_save_failure_does_not_skip_writable_session_save。
+既存テスト宣言：[src/pdf/mupdf_backend.rs](../../src/pdf/mupdf_backend.rs) の externally_replaced_pdf_is_not_overwritten_by_save、save_as_verifies_temp_copy_and_keeps_source_unchanged、[src/app/tests/external_changes.rs](../../src/app/tests/external_changes.rs) の saved_as_completion_keeps_edit_copy_and_external_source_reachable、[src/app/tests/session_close.rs](../../src/app/tests/session_close.rs) の queued_save_blocks_close_until_document_returns_clean、[src/app/tests/settings.rs](../../src/app/tests/settings.rs) の settings_save_failure_does_not_skip_writable_session_save。
 
 ## 9. セッションと設定
 
@@ -130,7 +130,7 @@ Windows のセッションファイルは %APPDATA%\LunaPDF\session.json、Linux
 
 確認箇所：[src/domain/session.rs](../../src/domain/session.rs) の SessionState、SessionLayout、SessionView、[src/persistence/session_codec.rs](../../src/persistence/session_codec.rs) の decode_session、[src/persistence/session_store.rs](../../src/persistence/session_store.rs) の SessionStore、config_path_for_current_user、[src/persistence/settings_store.rs](../../src/persistence/settings_store.rs) の SettingsStore、[src/domain/settings.rs](../../src/domain/settings.rs) の AppSettings、DefaultDisplayMode、DefaultZoomMode、[src/app.rs](../../src/app.rs) の menu_bar、set_wheel_scroll_speed、set_default_display_mode、set_default_zoom_mode。
 
-既存テスト宣言：[src/domain/settings.rs](../../src/domain/settings.rs) の default_settings_use_continuous_fit_width_and_normal_wheel_speed、[src/persistence/session_codec.rs](../../src/persistence/session_codec.rs) の schema_one_migrates_to_single_entries_and_defaults_colors、schema_two_migrates_visible_pair_and_preserves_old_bar_order、[src/persistence/settings_store.rs](../../src/persistence/settings_store.rs) の settings_round_trip_all_fields、legacy_settings_use_default_view_modes、settings_reject_fixed_default_zoom_and_unknown_fields、wheel_settings_store_defaults_round_trips_and_stays_separate_from_session、[src/app/tests.rs](../../src/app/tests.rs) の startup_restores_shared_order_split_focus_direction_and_ratio、startup_applies_loaded_wheel_speed_and_ui_changes_apply_and_persist_immediately、settings_updates_persist_immediately_without_overwriting_other_values。
+既存テスト宣言：[src/domain/settings.rs](../../src/domain/settings.rs) の default_settings_use_continuous_fit_width_and_normal_wheel_speed、[src/persistence/session_codec.rs](../../src/persistence/session_codec.rs) の schema_one_migrates_to_single_entries_and_defaults_colors、schema_two_migrates_visible_pair_and_preserves_old_bar_order、[src/persistence/settings_store.rs](../../src/persistence/settings_store.rs) の settings_round_trip_all_fields、legacy_settings_use_default_view_modes、settings_reject_fixed_default_zoom_and_unknown_fields、wheel_settings_store_defaults_round_trips_and_stays_separate_from_session、[src/app/tests/session_close.rs](../../src/app/tests/session_close.rs) の startup_restores_shared_order_split_focus_direction_and_ratio、[src/app/tests/settings.rs](../../src/app/tests/settings.rs) の startup_applies_loaded_wheel_speed_and_ui_changes_apply_and_persist_immediately、settings_updates_persist_immediately_without_overwriting_other_values。
 
 ## 10. 印刷、エラー、バージョン表示
 
@@ -144,7 +144,7 @@ Windows のセッションファイルは %APPDATA%\LunaPDF\session.json、Linux
 
 確認箇所：[src/app.rs](../../src/app.rs) の can_print、print、error_banner、document_failure_message、About 表示、menu_bar、[src/pdf/windows_print.rs](../../src/pdf/windows_print.rs) の show_print_dialog、print_selected_pages、[src/pdf/print_layout.rs](../../src/pdf/print_layout.rs)。配布物の version は Cargo package metadata から参照する。
 
-既存テスト宣言：[src/pdf/print_layout.rs](../../src/pdf/print_layout.rs) の page_is_centered_and_preserves_aspect_ratio、mixed_pages_get_independent_orientation_and_content_plans、auto_disabled_keeps_current_orientation_and_zero_rotation、[src/app/tests.rs](../../src/app/tests.rs) の worker_errors_have_japanese_guidance_and_keep_diagnostic_detail、error_banner_dismisses_app_and_active_document_errors_independently。印刷ダイアログ、OS、実プリンターでの受入確認は今回行っていない。
+既存テスト宣言：[src/pdf/print_layout.rs](../../src/pdf/print_layout.rs) の page_is_centered_and_preserves_aspect_ratio、mixed_pages_get_independent_orientation_and_content_plans、auto_disabled_keeps_current_orientation_and_zero_rotation、[src/app/tests/diagnostics.rs](../../src/app/tests/diagnostics.rs) の worker_errors_have_japanese_guidance_and_keep_diagnostic_detail、error_banner_dismisses_app_and_active_document_errors_independently。印刷ダイアログ、OS、実プリンターでの受入確認は今回行っていない。
 
 ## 確認範囲
 

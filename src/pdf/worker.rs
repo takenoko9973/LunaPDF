@@ -880,6 +880,7 @@ mod tests {
     use super::*;
     use crate::domain::annotation::{AnnotationId, PdfAnnotationColor};
     use crate::domain::document::TileSpec;
+    use crate::pdf::test_support::write_blank_pdf;
     use mupdf::color::AnnotationColor;
     use mupdf::pdf::PdfDocument;
     use mupdf::{Quad, Rect, Size};
@@ -1229,12 +1230,7 @@ mod tests {
     fn existing_annotation_snapshot_reaches_event_queue() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("annotations.pdf");
-        let path_text = path.to_str().unwrap();
-        {
-            let mut document = PdfDocument::new();
-            let _page = document.new_page(Size::new(300.0, 400.0)).unwrap();
-            document.save(path_text).unwrap();
-        }
+        write_blank_pdf(&path);
         let service = DocumentService::spawn(path);
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut request_sent = false;
@@ -1269,12 +1265,7 @@ mod tests {
     fn highlight_index_worker_suppresses_canceled_generation_then_returns_current_batch() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("highlight-index.pdf");
-        let path_text = path.to_str().unwrap();
-        {
-            let mut document = PdfDocument::new();
-            let _page = document.new_page(Size::new(300.0, 400.0)).unwrap();
-            document.save(path_text).unwrap();
-        }
+        write_blank_pdf(&path);
         let service = DocumentService::spawn(path);
         let deadline = Instant::now() + Duration::from_secs(5);
         let canceled = highlight_index_request(1);

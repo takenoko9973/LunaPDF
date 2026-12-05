@@ -1,6 +1,8 @@
 mod mupdf_backend;
 #[cfg(any(windows, test))]
 mod print_layout;
+#[cfg(test)]
+pub(crate) mod test_support;
 #[cfg(windows)]
 mod windows_print;
 mod worker;
