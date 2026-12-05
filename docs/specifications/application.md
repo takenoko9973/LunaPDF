@@ -76,9 +76,9 @@ PDF 内のリンクにポインターを合わせると、リンク領域を薄�
 
 外部 URL は前後の空白を除去し、制御文字を含まない `http://` または `https://` に限って既定のブラウザーに渡す。スキームの大文字と小文字は区別しない。対象外のスキームや文書の範囲外を指す内部リンクは起動対象から外す。ブラウザーの起動を依頼できなかった場合は、アプリのエラー表示に日本語の案内と詳細を表示する。
 
-確認箇所：[src/pdf/mupdf_backend.rs](../../src/pdf/mupdf_backend.rs) の load_text_snapshot、link_annotation_http_url、[src/ui/viewport/interaction.rs](../../src/ui/viewport/interaction.rs) の PageViewport::interact_at、[src/app/document_view.rs](../../src/app/document_view.rs) の continuous_view、single_page_view、activate_page_link、[src/platform/mod.rs](../../src/platform/mod.rs) の external_http_url、open_external_url。
+確認箇所：[src/pdf/mupdf_backend/content.rs](../../src/pdf/mupdf_backend/content.rs) の load_text_snapshot、link_annotation_http_url、[src/ui/viewport/interaction.rs](../../src/ui/viewport/interaction.rs) の PageViewport::interact_at、[src/app/document_view.rs](../../src/app/document_view.rs) の continuous_view、single_page_view、activate_page_link、[src/platform/mod.rs](../../src/platform/mod.rs) の external_http_url、open_external_url。
 
-既存テスト宣言：[src/pdf/mupdf_backend.rs](../../src/pdf/mupdf_backend.rs) の text_snapshot_extracts_only_http_urls_and_in_range_internal_links、[src/ui/viewport/tests.rs](../../src/ui/viewport/tests.rs) の pdf_link_hover_highlights_the_quad_and_prioritizes_the_destination_tooltip、pdf_link_activates_only_on_an_undragged_click_released_on_the_same_link、[src/app/tests/navigation.rs](../../src/app/tests/navigation.rs) の pdf_external_link_uses_url_opener_and_displays_errors_in_both_views、pdf_internal_link_jumps_in_the_clicked_split_pane_in_both_views、[src/platform/mod.rs](../../src/platform/mod.rs) の external_url_opener_rejects_unsupported_schemes_and_control_characters。
+既存テスト宣言：[src/pdf/mupdf_backend/tests/content.rs](../../src/pdf/mupdf_backend/tests/content.rs) の text_snapshot_extracts_only_http_urls_and_in_range_internal_links、[src/ui/viewport/tests.rs](../../src/ui/viewport/tests.rs) の pdf_link_hover_highlights_the_quad_and_prioritizes_the_destination_tooltip、pdf_link_activates_only_on_an_undragged_click_released_on_the_same_link、[src/app/tests/navigation.rs](../../src/app/tests/navigation.rs) の pdf_external_link_uses_url_opener_and_displays_errors_in_both_views、pdf_internal_link_jumps_in_the_clicked_split_pane_in_both_views、[src/platform/mod.rs](../../src/platform/mod.rs) の external_url_opener_rejects_unsupported_schemes_and_control_characters。
 
 ## 6. 検索と IME
 
@@ -100,9 +100,9 @@ PDF 上のテキスト範囲を選択してコピーし、選択範囲からハ�
 
 アプリが行ったハイライトの作成・更新・削除は Undo 履歴に記録され、最後の編集から戻せる。PDF 保存では変更を反映し、保存後に開き直して変更を検証する。保存・再読込を経ても編集したハイライトが残ることを確認するコードがある。
 
-確認箇所：[src/domain/selection.rs](../../src/domain/selection.rs) の選択範囲処理、[src/domain/highlight_index.rs](../../src/domain/highlight_index.rs) の next_highlight_index_request、apply_highlight_index_batch、[src/ui/annotation_editor.rs](../../src/ui/annotation_editor.rs) の注釈エディター、[src/app.rs](../../src/app.rs) の copy_selection、create_highlight、undo、annotation_editor_overlay、[src/pdf/mupdf_backend.rs](../../src/pdf/mupdf_backend.rs) の create_highlight、update_annotation、delete_annotation、undo、save。
+確認箇所：[src/domain/selection.rs](../../src/domain/selection.rs) の選択範囲処理、[src/domain/highlight_index.rs](../../src/domain/highlight_index.rs) の next_highlight_index_request、apply_highlight_index_batch、[src/ui/annotation_editor.rs](../../src/ui/annotation_editor.rs) の注釈エディター、[src/app.rs](../../src/app.rs) の copy_selection、create_highlight、undo、annotation_editor_overlay、[src/pdf/mupdf_backend/annotations.rs](../../src/pdf/mupdf_backend/annotations.rs) の create_highlight、update_annotation、delete_annotation、undo、[src/pdf/mupdf_backend/save.rs](../../src/pdf/mupdf_backend/save.rs) の save。
 
-既存テスト宣言：[src/domain/selection.rs](../../src/domain/selection.rs) の logical_selection_preserves_line_boundaries、[src/pdf/mupdf_backend.rs](../../src/pdf/mupdf_backend.rs) の updates_existing_highlight_and_undo_restores_exact_properties、update_and_delete_survive_save_and_reopen、annotation_flags_limit_only_the_supported_edits。
+既存テスト宣言：[src/domain/selection.rs](../../src/domain/selection.rs) の logical_selection_preserves_line_boundaries、[src/pdf/mupdf_backend/tests/annotations.rs](../../src/pdf/mupdf_backend/tests/annotations.rs) の updates_existing_highlight_and_undo_restores_exact_properties、update_and_delete_survive_save_and_reopen、annotation_flags_limit_only_the_supported_edits。
 
 ## 8. 保存、外部変更、タブ終了
 
@@ -112,9 +112,9 @@ PDF 上のテキスト範囲を選択してコピーし、選択範囲からハ�
 
 未保存の文書を閉じるときは保存、破棄、キャンセルを選ぶ。保存中・印刷中は処理完了まで終了を待つ。注釈のコメント編集が未確定、または注釈処理中のときは、その状態を確定または破棄するまでタブを閉じられない。ウィンドウ終了では対象文書ごとに未保存編集を処理し、その後に設定とセッションを保存する。設定またはセッションの保存に失敗した場合は、再試行、セッションを保存せず終了、キャンセルを選ぶ。
 
-確認箇所：[src/app.rs](../../src/app.rs) の save、save_conflicted_document_as、close_tab、apply_close_decision、handle_window_close、finalize_session_and_close、[src/pdf/mupdf_backend.rs](../../src/pdf/mupdf_backend.rs) の save、save_as、[src/domain/lifecycle.rs](../../src/domain/lifecycle.rs) の external_poll_action、external_replacement_action。
+確認箇所：[src/app.rs](../../src/app.rs) の save、save_conflicted_document_as、close_tab、apply_close_decision、handle_window_close、finalize_session_and_close、[src/pdf/mupdf_backend/save.rs](../../src/pdf/mupdf_backend/save.rs) の save、save_as、[src/domain/lifecycle.rs](../../src/domain/lifecycle.rs) の external_poll_action、external_replacement_action。
 
-既存テスト宣言：[src/pdf/mupdf_backend.rs](../../src/pdf/mupdf_backend.rs) の externally_replaced_pdf_is_not_overwritten_by_save、save_as_verifies_temp_copy_and_keeps_source_unchanged、[src/app/tests/external_changes.rs](../../src/app/tests/external_changes.rs) の saved_as_completion_keeps_edit_copy_and_external_source_reachable、[src/app/tests/session_close.rs](../../src/app/tests/session_close.rs) の queued_save_blocks_close_until_document_returns_clean、[src/app/tests/settings.rs](../../src/app/tests/settings.rs) の settings_save_failure_does_not_skip_writable_session_save。
+既存テスト宣言：[src/pdf/mupdf_backend/tests/save.rs](../../src/pdf/mupdf_backend/tests/save.rs) の externally_replaced_pdf_is_not_overwritten_by_save、save_as_verifies_temp_copy_and_keeps_source_unchanged、[src/app/tests/external_changes.rs](../../src/app/tests/external_changes.rs) の saved_as_completion_keeps_edit_copy_and_external_source_reachable、[src/app/tests/session_close.rs](../../src/app/tests/session_close.rs) の queued_save_blocks_close_until_document_returns_clean、[src/app/tests/settings.rs](../../src/app/tests/settings.rs) の settings_save_failure_does_not_skip_writable_session_save。
 
 ## 9. セッションと設定
 

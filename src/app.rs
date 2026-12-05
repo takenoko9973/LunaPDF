@@ -52,7 +52,10 @@ use crate::domain::settings::{
 use crate::domain::tabs::{
     OpenTabResult, RestoredTabEntry, SplitDirection, SplitSide, TabEntry, TabId, TabState,
 };
-use crate::pdf::{DocumentCommand, DocumentEvent, DocumentService, read_document_version};
+use crate::pdf::{
+    DocumentCommand, DocumentEvent, DocumentService, read_document_version,
+    read_optional_document_version,
+};
 use crate::persistence::session_store::SessionStore;
 use crate::persistence::settings_store::SettingsStore;
 use crate::platform::canonical_document_path;
@@ -1122,11 +1125,11 @@ impl PrototypeApp {
         else {
             return;
         };
-        let expected_destination = match optional_document_version(&destination) {
+        let expected_destination = match read_optional_document_version(&destination) {
             Ok(version) => version,
             Err(error) => {
                 self.documents[index].error = Some(format!(
-                    "別名保存先を確認できませんでした。保存先の権限を確認してください。詳細: {error}"
+                    "別名保存先を確認できませんでした。保存先の権限を確認してください。詳細: {error:#}"
                 ));
                 return;
             }
@@ -5708,20 +5711,8 @@ fn find_same_folder_rename(path: &Path, expected: DocumentVersion) -> Option<Pat
         .find_map(|entry| {
             let candidate = entry.path();
             let version = read_document_version(&candidate).ok()?;
-            (version.identity_primary == expected.identity_primary
-                && version.identity_secondary == expected.identity_secondary)
-                .then_some(candidate)
+            same_file_identity(version, expected).then_some(candidate)
         })
-}
-
-fn optional_document_version(path: &Path) -> std::result::Result<Option<DocumentVersion>, String> {
-    match std::fs::metadata(path) {
-        Ok(_) => read_document_version(path)
-            .map(Some)
-            .map_err(|error| error.to_string()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.to_string()),
-    }
 }
 
 fn canonical_save_as_destination(path: &Path) -> std::result::Result<PathBuf, String> {
