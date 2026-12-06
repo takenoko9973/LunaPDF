@@ -15,8 +15,8 @@ Linux検証は既存のDev Container workspaceへの `exec` を優先する。[�
 
 Docker/Cargoの実行コマンドと再利用・並列実行の選択は[現行運用手順](development-workflow.md)を参照する。
 
-- 関連テストから通常の検証までまとめて実行する場合は [verify.ps1](../scripts/verify.ps1) の `fast`（既定）を使う。`-Filter` でテストを絞り、Clippy・Windows GNU の型検査・静的検査まで必要な場合は `-Profile full` を指定する。
-- 依存関係の検査は `-Profile deps` を使う。文書の相対リンクとテスト宣言だけを確認する場合は [check-docs.ps1](../scripts/check-docs.ps1)、層境界だけを確認する場合は [check-layers.ps1](../scripts/check-layers.ps1) を使う。
+- 関連テストから通常の検証までまとめて実行する場合は [verify.ps1](../scripts/verify.ps1) の `fast`（既定）を使う。`-Filter` でテストを絞り、Clippy・Windows GNU のテストターゲットの型検査・静的検査まで必要な場合は `-Profile full` を指定する。
+- 依存関係の検査は `-Profile deps` を使う。文書の相対リンク、テスト宣言、確認箇所のシンボルだけを確認する場合は [check-docs.ps1](../scripts/check-docs.ps1)、層境界だけを確認する場合は [check-layers.ps1](../scripts/check-layers.ps1) を使う。
 
 結果は、対象の検査ごとに次のいずれかで記録する。
 

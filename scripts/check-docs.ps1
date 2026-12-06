@@ -42,14 +42,32 @@ $testCount = 0
 $testNamesByFile = @{}
 $srcRoot = Join-Path $checkoutRoot 'src'
 # コメントや文字列に書かれたコード例を宣言に含めない。
-$testPattern = @'
+$rustNonCodePattern = @'
 (?msx)
     //[^\r\n]*
   | /\*(?:[^*/]+|/(?!\*)|\*(?!/)|/\*(?<block>)|\*/(?<-block>))*(?(block)(?!))\*/
   | \b(?:br|cr|r)(?<hash>\#*)".*?"\k<hash>
   | "(?:\\.|[^"\\])*"
   | '(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\r\n])'
-  | ^[ \t]*\#\[\s*test\s*\]\s*(?:\#\[[^\r\n]*\]\s*|//[^\r\n]*\s*)*
+'@
+
+$rustCodeByFile = @{}
+function Get-RustCode {
+    param([string]$SourcePath)
+
+    if (-not $rustCodeByFile.ContainsKey($SourcePath)) {
+        $rust = [IO.File]::ReadAllText($SourcePath)
+        $rustCodeByFile[$SourcePath] = [regex]::Replace($rust, $rustNonCodePattern, {
+            param($match)
+            $match.Value -replace '[^\r\n]', ' '
+        })
+    }
+    $rustCodeByFile[$SourcePath]
+}
+
+$testPattern = @'
+(?msx)
+    ^[ \t]*\#\[\s*test\s*\]\s*(?:\#\[[^\r\n]*\]\s*)*
     (?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(?<name>\w+)\s*\(
 '@
 $declarationPattern = '\[(?<file>src/[^\]]+\.rs)\]\((?<target>[^)]+)\)\s*の\s*(?<names>.+?)(?=、\[|$)'
@@ -76,7 +94,7 @@ foreach ($line in Get-Content -LiteralPath $applicationPath -Encoding UTF8) {
         if (-not $testNamesByFile.ContainsKey($sourcePath)) {
             $testNamesByFile[$sourcePath] = @()
             if (Test-Path -LiteralPath $sourcePath -PathType Leaf) {
-                $rust = Get-Content -LiteralPath $sourcePath -Raw -Encoding UTF8
+                $rust = Get-RustCode $sourcePath
                 $testNamesByFile[$sourcePath] = @(
                     foreach ($test in [regex]::Matches($rust, $testPattern)) {
                         if ($test.Groups['name'].Success) {
@@ -99,8 +117,76 @@ if ($declarationCount -eq 0) {
     $issues.Add('application.md: 既存テスト宣言が見つかりません。')
 }
 
+# 確認箇所には実装の説明も含まれるため、識別子だけの項目を検査する。
+$identifier = '[A-Za-z_][A-Za-z0-9_]*'
+$symbolPattern = "^(?<name>$identifier)(?:::(?<method>$identifier))?$"
+$locationPattern = '^\[(?<file>src/[^\]]+\.rs)\]\((?<target>[^)]+)\)(?:\s+の\s*(?<names>.*))?$'
+$braceBody = '(?:[^{}]|\{(?<brace>)|\}(?<-brace>))*(?(brace)(?!))'
+$bodyItemPattern = "\bfn\s+(?<method>$identifier)\b|\{$braceBody\}"
+
+function Test-RustSymbol {
+    param([string]$Code, [string]$Name, [string]$Method)
+
+    if (-not $Method) {
+        return $Code -cmatch "\b(?:fn|struct|enum|union|type|trait|const|static(?:\s+mut)?|mod)\s+(?:r#)?$Name\b"
+    }
+
+    # 型自身の impl の直下にあるメソッドを確認し、別の impl やメソッド本体を除外する。
+    $implPattern = "\bimpl\s+$Name\s*\{(?<body>$braceBody)\}"
+    foreach ($impl in [regex]::Matches($Code, $implPattern)) {
+        foreach ($item in [regex]::Matches($impl.Groups['body'].Value, $bodyItemPattern)) {
+            if ($item.Groups['method'].Value -ceq $Method) {
+                return $true
+            }
+        }
+    }
+    return $false
+}
+
+$symbolCount = 0
+$locationDocuments = @($applicationPath, (Join-Path $docsRoot 'specifications/keyboard-navigation.md'))
+foreach ($documentPath in $locationDocuments) {
+    $documentName = Split-Path -Leaf $documentPath
+    $countBefore = $symbolCount
+    $lineNumber = 0
+    foreach ($line in Get-Content -LiteralPath $documentPath -Encoding UTF8) {
+        $lineNumber++
+        if ($line -cnotmatch '^(?:現行実装の)?確認箇所[：:]\s*(?<locations>[^。]+)') {
+            continue
+        }
+        $locations = $Matches.locations
+        foreach ($location in ($locations -split '、(?=\[)')) {
+            if ($location -cnotmatch $locationPattern) {
+                continue
+            }
+            $source = $Matches.file
+            $entries = $Matches.names
+            $sourcePath = [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $documentPath) $Matches.target))
+            $labeledPath = [IO.Path]::GetFullPath((Join-Path $checkoutRoot $source))
+            if (-not $sourcePath.StartsWith($srcRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -or
+                $sourcePath -ne $labeledPath -or -not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
+                $issues.Add("$($documentName):$($lineNumber): $location")
+                continue
+            }
+            foreach ($entry in ($entries -split '、')) {
+                $symbol = $entry.Trim().Trim('`')
+                if ($symbol -cnotmatch $symbolPattern) {
+                    continue
+                }
+                $symbolCount++
+                if (-not (Test-RustSymbol (Get-RustCode $sourcePath) $Matches.name $Matches.method)) {
+                    $issues.Add("$($documentName):$($lineNumber): $source に $symbol の定義がありません。")
+                }
+            }
+        }
+    }
+    if ($symbolCount -eq $countBefore) {
+        $issues.Add("$($documentName): 確認箇所のシンボルが見つかりません。")
+    }
+}
+
 if ($issues.Count) {
     $issues | ForEach-Object { [Console]::Error.WriteLine($_) }
     exit 1
 }
-Write-Output "OK: links=$linkCount tests=$testCount"
+Write-Output "OK: links=$linkCount tests=$testCount symbols=$symbolCount"

@@ -17,10 +17,12 @@ $nonCodePattern = @'
 $testPattern = '(?m)^[ \t]*#\[\s*test\s*\]'
 $uiCrates = 'eframe|egui'
 $domainCrates = "$uiCrates|serde_json|tempfile"
-$domainPaths = @{
-    std = 'fs'
-    crate = 'platform|ui|app|pdf|persistence'
+$forbiddenUiModules = 'app|pdf|persistence|platform'
+$forbiddenPaths = @{
+    domain = @{ std = 'fs'; crate = "ui|$forbiddenUiModules" }
+    ui = @{ crate = $forbiddenUiModules }
 }
+$forbiddenCrates = @{ domain = $domainCrates; render = $uiCrates }
 $groupItems = '(?:[^{}]|\{(?<depth>)|\}(?<-depth>))*(?(depth)(?!))'
 $issues = [System.Collections.Generic.List[string]]::new()
 $summary = foreach ($layer in $layerNames) {
@@ -37,18 +39,16 @@ $summary = foreach ($layer in $layerNames) {
         $code = [regex]::Replace($rust, $nonCodePattern, { param($match) $match.Value -replace '[^\r\n]', ' ' })
         $tests += [regex]::Matches($code, $testPattern).Count
 
-        if ($layer -notin @('domain', 'render')) {
-            continue
+        $violations = @()
+        $importGroups = @{}
+        if ($forbiddenCrates.ContainsKey($layer)) {
+            $crateNames = $forbiddenCrates[$layer]
+            $cratePattern = "\b(?:$crateNames)\b(?=\s*::)|\b(?:use|extern\s+crate)\s+(?:::)?\s*(?:r#)?(?:$crateNames)\b"
+            $violations += [regex]::Matches($code, $cratePattern)
+            $importGroups['\buse\s+'] = $crateNames
         }
-        $crateNames = $uiCrates
-        if ($layer -eq 'domain') {
-            $crateNames = $domainCrates
-        }
-        $cratePattern = "\b(?:$crateNames)\b(?=\s*::)|\b(?:use|extern\s+crate)\s+(?:::)?\s*(?:r#)?(?:$crateNames)\b"
-        $violations = @([regex]::Matches($code, $cratePattern))
-        $importGroups = @{ '\buse\s+' = $crateNames }
-        if ($layer -eq 'domain') {
-            foreach ($path in $domainPaths.GetEnumerator()) {
+        if ($forbiddenPaths.ContainsKey($layer)) {
+            foreach ($path in $forbiddenPaths[$layer].GetEnumerator()) {
                 $prefix = "\b$($path.Key)\s*::\s*"
                 $modules = $path.Value
                 $violations += [regex]::Matches($code, "$prefix(?:r#)?(?:$modules)\b")
@@ -69,6 +69,9 @@ $summary = foreach ($layer in $layerNames) {
             }
         }
 
+        if (-not $violations.Count) {
+            continue
+        }
         $relativeFile = $file.FullName.Substring($checkoutRoot.Length + 1)
         $sourceLines = $rust -split '\r\n|\n|\r'
         $lineNumbers = foreach ($violation in $violations) {

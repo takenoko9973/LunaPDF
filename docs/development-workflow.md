@@ -16,7 +16,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify.ps1 -Profile 
 [verify.ps1](../scripts/verify.ps1) は、稼働中の Compose workspace の `/workspace` が対象 checkout を指すことを照合し、一致したコンテナで Cargo を実行します。
 既定の `fast` はテスト、テストターゲットの型検査、整形、差分の空白を検査します。`-Filter` はテスト名の部分一致で対象を絞ります。
 テストには `cargo-nextest` を使い、未導入の場合は `cargo test` で実行します。
-`full` は Clippy、Windows GNU 向けの `cargo check`、文書検査、層境界検査も実行します。
+`full` は Clippy、Windows GNU 向けのテストターゲットの型検査（`cargo check --locked --tests --target x86_64-pc-windows-gnu`）、文書検査、層境界検査も実行します。
 `deps` は `cargo deny check` を実行します。`cargo-deny` が見つからない場合は、対象の Dev Container を再ビルドしてください。
 
 文書検査と層境界検査は Docker なしで個別に実行できます。
@@ -25,6 +25,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify.ps1 -Profile 
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-docs.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-layers.ps1
 ```
+
+## リリース時のバージョン更新
+
+[bump-version.ps1](../scripts/bump-version.ps1) の `-DryRun` で現在のバージョン、ローカルタグ、予定操作を確認できます。通常実行では照合済みの Dev Container でロックファイルを更新し、`verify.ps1 -Profile fast` を実行します。コミットを作る場合は `-Commit`、同時に注釈付きタグも作る場合は `-Commit -Tag` を指定します。
 
 ## 対象checkoutとCompose projectの照合
 

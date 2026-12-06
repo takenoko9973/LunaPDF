@@ -88,7 +88,7 @@ PDF 内のリンクにポインターを合わせると、リンク領域を薄�
 
 検索が未完了の間は語の変更などに応じて検索をやり直す。完了後はホイール、フォーカス移動、再描画だけでは検索をやり直さない。IME の変換中・確定イベントは検索結果への移動として扱わない。古い検索世代または文書リビジョンに属する結果は採用しない。
 
-確認箇所：[src/domain/search.rs](../../src/domain/search.rs) の SearchState::needs_restart、SearchState::receive_page、next_search_match、search_match_anchor、[src/app/search.rs](../../src/app/search.rs) の begin_search、navigate_search、receive_search_page、[src/app/chrome.rs](../../src/app/chrome.rs) の検索欄描画と Event::Ime 処理。
+確認箇所：[src/domain/search.rs](../../src/domain/search.rs) の SearchState::needs_restart、SearchState::receive_page、next_search_match、search_match_anchor、[src/app/search.rs](../../src/app/search.rs) の begin_search、navigate_search、receive_search_page、[src/app/chrome.rs](../../src/app/chrome.rs) の toolbar。検索欄描画と Event::Ime 処理を含む。
 
 既存テスト宣言：[src/app/tests/search.rs](../../src/app/tests/search.rs) の search_text_edit_enter_navigates_matches_without_restarting、search_text_edit_enter_ignores_zero_matches_and_ime_confirmation、completed_search_survives_wheel_focus_and_repaint_but_partial_search_restarts、search_clear_control_is_inside_field_and_rejects_late_results。
 
@@ -100,7 +100,7 @@ PDF 上のテキスト範囲を選択してコピーし、選択範囲からハ�
 
 アプリが行ったハイライトの作成・更新・削除は Undo 履歴に記録され、最後の編集から戻せる。PDF 保存では変更を反映し、保存後に開き直して変更を検証する。保存・再読込を経ても編集したハイライトが残ることを確認するコードがある。
 
-確認箇所：[src/domain/selection.rs](../../src/domain/selection.rs) の選択範囲処理、[src/domain/highlight_index.rs](../../src/domain/highlight_index.rs) の next_highlight_index_request、apply_highlight_index_batch、[src/ui/annotation_editor.rs](../../src/ui/annotation_editor.rs) の注釈エディター、[src/app/annotations.rs](../../src/app/annotations.rs) の copy_selection、create_highlight、undo、annotation_editor_overlay、[src/pdf/mupdf_backend/annotations.rs](../../src/pdf/mupdf_backend/annotations.rs) の create_highlight、update_annotation、delete_annotation、undo、[src/pdf/mupdf_backend/save.rs](../../src/pdf/mupdf_backend/save.rs) の save。
+確認箇所：[src/domain/selection.rs](../../src/domain/selection.rs) の selected_glyph_range、selection_text、[src/domain/highlight_index.rs](../../src/domain/highlight_index.rs) の next_highlight_index_request、apply_highlight_index_batch、[src/ui/annotation_editor.rs](../../src/ui/annotation_editor.rs) の show_annotation_editor、[src/app/annotations.rs](../../src/app/annotations.rs) の copy_selection、create_highlight、undo、annotation_editor_overlay、[src/pdf/mupdf_backend/annotations.rs](../../src/pdf/mupdf_backend/annotations.rs) の create_highlight、update_annotation、delete_annotation、undo、[src/pdf/mupdf_backend/save.rs](../../src/pdf/mupdf_backend/save.rs) の save。
 
 既存テスト宣言：[src/domain/selection.rs](../../src/domain/selection.rs) の logical_selection_preserves_line_boundaries、[src/pdf/mupdf_backend/tests/annotations.rs](../../src/pdf/mupdf_backend/tests/annotations.rs) の updates_existing_highlight_and_undo_restores_exact_properties、update_and_delete_survive_save_and_reopen、annotation_flags_limit_only_the_supported_edits。
 
@@ -142,7 +142,7 @@ Windows のセッションファイルは %APPDATA%\LunaPDF\session.json、Linux
 
 「LunaPDF について」には、[`Cargo.toml`](../../Cargo.toml) の `[package].version` が `CARGO_PKG_VERSION` を通じて表示される。
 
-確認箇所：[src/app/documents.rs](../../src/app/documents.rs) の can_print、print、[src/app/chrome.rs](../../src/app/chrome.rs) の error_banner、About 表示、menu_bar、[src/app/events.rs](../../src/app/events.rs) の document_failure_message、[src/pdf/windows_print.rs](../../src/pdf/windows_print.rs) の show_print_dialog、print_selected_pages、[src/pdf/print_layout.rs](../../src/pdf/print_layout.rs)。配布物の version は Cargo package metadata から参照する。
+確認箇所：[src/app/documents.rs](../../src/app/documents.rs) の can_print、print、[src/app/chrome.rs](../../src/app/chrome.rs) の error_banner、menu_bar、[src/app/events.rs](../../src/app/events.rs) の document_failure_message、[src/pdf/windows_print.rs](../../src/pdf/windows_print.rs) の show_print_dialog、print_selected_pages、[src/pdf/print_layout.rs](../../src/pdf/print_layout.rs)。menu_bar は About 表示を含む。配布物の version は Cargo package metadata から参照する。
 
 既存テスト宣言：[src/pdf/print_layout.rs](../../src/pdf/print_layout.rs) の page_is_centered_and_preserves_aspect_ratio、mixed_pages_get_independent_orientation_and_content_plans、auto_disabled_keeps_current_orientation_and_zero_rotation、[src/app/tests/diagnostics.rs](../../src/app/tests/diagnostics.rs) の worker_errors_have_japanese_guidance_and_keep_diagnostic_detail、error_banner_dismisses_app_and_active_document_errors_independently。印刷ダイアログ、OS、実プリンターでの受入確認は今回行っていない。
 
