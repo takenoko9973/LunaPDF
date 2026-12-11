@@ -1,4 +1,5 @@
 use crate::domain::document::PageRect;
+use crate::pdf::mupdf_backend::MuPdfBackend;
 
 const PRINT_SCALE_RELATIVE_EPSILON: f32 = 1.0e-5;
 
@@ -87,14 +88,32 @@ pub(super) struct PrintPlan {
 }
 
 impl PrintLayout {
-    /// 1 ページの PDF をプリンターの印刷可能なデバイスピクセル領域内に収める。
+    #[cfg(test)]
     pub(super) fn fit(
         bounds: PageRect,
         printable_width: u32,
         printable_height: u32,
     ) -> Option<Self> {
-        // プリンターの能力値とページボックスは OS/PDF の境界をまたぐため、ここで
-        // 物理的に無効な値をすべて拒否し、後段の GDI で曖昧なスケーリングを避ける。
+        Self::fit_rotated(
+            bounds,
+            PdfRotation::None,
+            PrintableArea {
+                width: printable_width,
+                height: printable_height,
+            },
+        )
+    }
+
+    /// 1 ページの PDF をプリンターの印字可能なデバイスピクセル領域に収める。
+    pub(super) fn fit_rotated(
+        bounds: PageRect,
+        rotation: PdfRotation,
+        printable_area: PrintableArea,
+    ) -> Option<Self> {
+        let PrintableArea {
+            width: printable_width,
+            height: printable_height,
+        } = printable_area;
         if printable_width == 0 || printable_height == 0 {
             return None;
         }
@@ -103,45 +122,37 @@ impl PrintLayout {
         if ![width, height].into_iter().all(is_positive_finite) {
             return None;
         }
+        let (width, height) = match rotation {
+            PdfRotation::None => (width, height),
+            PdfRotation::Clockwise90 | PdfRotation::Clockwise270 => (height, width),
+        };
         let mut scale = (printable_width as f32 / width).min(printable_height as f32 / height);
         if !is_positive_finite(scale) {
             return None;
         }
 
-        // MuPDF は幅だけでなく変換後のページボックスを丸める。この規則に合わせることで、
-        // 要求する帯をゼロでないページボックス内に収める。
-        let mut pixel_width = scaled_extent(bounds.x0, bounds.x1, scale)?;
-        let mut pixel_height = scaled_extent(bounds.y0, bounds.y1, scale)?;
-        if pixel_width > printable_width || pixel_height > printable_height {
-            // ゼロでないページボックスを変換すると、両端が外側へ 1 ピクセル丸められる
-            // ことがある。諦める前に、その丸めによる超過分だけを減らす。
+        // 外側丸めで補正後も超過する場合がある。異常な座標での反復を制限し、
+        // 描画と同じ変換で印字可能領域に収まることを確認した寸法だけを採用する。
+        for _ in 0..8 {
+            let (_, pixel_bounds) = MuPdfBackend::print_transform(bounds, scale, rotation).ok()?;
+            let pixel_width = pixel_bounds.x1.checked_sub(pixel_bounds.x0)? as u32;
+            let pixel_height = pixel_bounds.y1.checked_sub(pixel_bounds.y0)? as u32;
+            if pixel_width <= printable_width && pixel_height <= printable_height {
+                let offset_x = i32::try_from((printable_width - pixel_width) / 2).ok()?;
+                let offset_y = i32::try_from((printable_height - pixel_height) / 2).ok()?;
+                return Some(Self {
+                    scale,
+                    pixel_width,
+                    pixel_height,
+                    offset_x,
+                    offset_y,
+                });
+            }
             let width_correction = printable_width as f32 / pixel_width as f32;
             let height_correction = printable_height as f32 / pixel_height as f32;
-            scale *= width_correction.min(height_correction);
-            pixel_width = scaled_extent(bounds.x0, bounds.x1, scale)?;
-            pixel_height = scaled_extent(bounds.y0, bounds.y1, scale)?;
+            scale = (scale * width_correction.min(height_correction)).min(scale.next_down());
         }
-        if pixel_width > printable_width || pixel_height > printable_height {
-            return None;
-        }
-        let offset_x = i32::try_from((printable_width - pixel_width) / 2).ok()?;
-        let offset_y = i32::try_from((printable_height - pixel_height) / 2).ok()?;
-        Some(Self {
-            scale,
-            pixel_width,
-            pixel_height,
-            offset_x,
-            offset_y,
-        })
-    }
-
-    pub(super) fn fit_rotated(
-        bounds: PageRect,
-        rotation: PdfRotation,
-        printable_area: PrintableArea,
-    ) -> Option<Self> {
-        let rotated_bounds = rotated_bounds(bounds, rotation)?;
-        Self::fit(rotated_bounds, printable_area.width, printable_area.height)
+        None
     }
 
     /// 固定された RGBA 予算の範囲でラスタを完全な走査線単位の帯に分割する。
@@ -284,37 +295,6 @@ fn is_positive_finite(value: f32) -> bool {
     value.is_finite() && value > 0.0
 }
 
-fn rotated_bounds(bounds: PageRect, rotation: PdfRotation) -> Option<PageRect> {
-    let width = bounds.width();
-    let height = bounds.height();
-    if ![width, height].into_iter().all(is_positive_finite) {
-        return None;
-    }
-    let (width, height) = match rotation {
-        PdfRotation::None => return Some(bounds),
-        PdfRotation::Clockwise90 | PdfRotation::Clockwise270 => (height, width),
-    };
-    Some(PageRect {
-        x0: 0.0,
-        y0: 0.0,
-        x1: width,
-        y1: height,
-    })
-}
-
-fn scaled_extent(start: f32, end: f32, scale: f32) -> Option<u32> {
-    let scaled_start = (start * scale).round();
-    let scaled_end = (end * scale).round();
-    if !scaled_start.is_finite() || !scaled_end.is_finite() {
-        return None;
-    }
-    let extent = f64::from(scaled_end) - f64::from(scaled_start);
-    if extent <= 0.0 || extent > f64::from(u32::MAX) {
-        return None;
-    }
-    Some(extent as u32)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,6 +375,38 @@ mod tests {
         assert!(layout.pixel_height <= 1_000);
         assert_eq!(layout.offset_x, (1_000 - layout.pixel_width as i32) / 2);
         assert_eq!(layout.offset_y, (1_000 - layout.pixel_height as i32) / 2);
+    }
+
+    #[test]
+    fn print_layout_fits_after_mupdf_rounding_exceeds_printable_area() {
+        let bounds = PageRect {
+            x0: 10.25,
+            y0: 20.25,
+            x1: 110.75,
+            y1: 220.75,
+        };
+        let rotation = PdfRotation::None;
+        let printable_area = PrintableArea {
+            width: 10,
+            height: 10,
+        };
+        let initial_scale = printable_area.height as f32 / bounds.height();
+        let (_, initial_bounds) =
+            MuPdfBackend::print_transform(bounds, initial_scale, rotation).unwrap();
+        assert_eq!(initial_bounds.y1 - initial_bounds.y0, 11);
+
+        let layout = PrintLayout::fit_rotated(bounds, rotation, printable_area).unwrap();
+        let (_, pixel_bounds) =
+            MuPdfBackend::print_transform(bounds, layout.scale, rotation).unwrap();
+        assert_eq!(
+            (layout.pixel_width, layout.pixel_height),
+            (
+                pixel_bounds.x1.abs_diff(pixel_bounds.x0),
+                pixel_bounds.y1.abs_diff(pixel_bounds.y0),
+            )
+        );
+        assert!(layout.pixel_width <= printable_area.width);
+        assert_eq!(layout.pixel_height, printable_area.height);
     }
 
     #[test]

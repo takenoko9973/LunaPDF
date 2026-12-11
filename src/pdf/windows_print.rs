@@ -385,7 +385,16 @@ fn print_selected_pages(
                 tile.spec == spec
                     && tile.page_pixel_width == plan.layout.pixel_width
                     && tile.page_pixel_height == plan.layout.pixel_height,
-                "MuPDF returned unexpected print strip geometry"
+                "MuPDF returned unexpected print strip geometry: page {}, rotation {:?}, scale {}; expected {:?} on {}x{}, got {:?} on {}x{}",
+                plan.page_index + 1,
+                plan.pdf_rotation,
+                plan.layout.scale,
+                spec,
+                plan.layout.pixel_width,
+                plan.layout.pixel_height,
+                tile.spec,
+                tile.page_pixel_width,
+                tile.page_pixel_height,
             );
             rgba_to_bgra_in_place(&mut tile.pixels_rgba);
 

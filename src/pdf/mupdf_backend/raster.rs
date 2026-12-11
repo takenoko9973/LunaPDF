@@ -201,7 +201,7 @@ impl MuPdfBackend {
         }
 
         let bounds = self.page_bounds[page_index];
-        let (transform, page_pixel_bounds) = print_transform(bounds, scale, rotation)?;
+        let (transform, page_pixel_bounds) = Self::print_transform(bounds, scale, rotation)?;
         let clip = tile_clip(page_pixel_bounds, spec)?;
         let mut pixmap = Pixmap::new_with_rect(&Colorspace::device_rgb(), clip, false)?;
         pixmap.clear_with(255)?;
@@ -238,53 +238,57 @@ impl MuPdfBackend {
             pixels_rgba,
         }))
     }
+
+    #[cfg(any(windows, test))]
+    pub(in crate::pdf) fn print_transform(
+        bounds: PageRect,
+        scale: f32,
+        rotation: PdfRotation,
+    ) -> Result<(Matrix, IRect)> {
+        ensure!(
+            bounds.width().is_finite()
+                && bounds.height().is_finite()
+                && bounds.width() > 0.0
+                && bounds.height() > 0.0,
+            "print page bounds must be finite and positive"
+        );
+        let transform = match rotation {
+            PdfRotation::None => Matrix::new_scale(scale, scale),
+            // MuPDFの表示座標は左上原点・Y下向きなので、正角度を時計回りとして扱う。
+            // 平行移動は回転後の最小座標を0へ戻し、PrintLayoutの帯座標と一致させる。
+            PdfRotation::Clockwise90 => Matrix::new(
+                0.0,
+                scale,
+                -scale,
+                0.0,
+                bounds.y1 * scale,
+                -bounds.x0 * scale,
+            ),
+            PdfRotation::Clockwise270 => Matrix::new(
+                0.0,
+                -scale,
+                scale,
+                0.0,
+                -bounds.y0 * scale,
+                bounds.x1 * scale,
+            ),
+        };
+        let page_pixel_bounds = Rect::new(bounds.x0, bounds.y0, bounds.x1, bounds.y1)
+            .transform(&transform)
+            .round();
+        ensure!(
+            page_pixel_bounds.x0 <= page_pixel_bounds.x1
+                && page_pixel_bounds.y0 <= page_pixel_bounds.y1
+                && !page_pixel_bounds.is_empty(),
+            "MuPDF returned an empty rotated print page"
+        );
+        Ok((transform, page_pixel_bounds))
+    }
 }
 
 // =================================================================
 // 印刷・タイルの座標と画素の変換
 // =================================================================
-#[cfg(any(windows, test))]
-fn print_transform(bounds: PageRect, scale: f32, rotation: PdfRotation) -> Result<(Matrix, IRect)> {
-    ensure!(
-        bounds.width().is_finite()
-            && bounds.height().is_finite()
-            && bounds.width() > 0.0
-            && bounds.height() > 0.0,
-        "print page bounds must be finite and positive"
-    );
-    let transform = match rotation {
-        PdfRotation::None => Matrix::new_scale(scale, scale),
-        // MuPDFの表示座標は左上原点・Y下向きなので、正角度を時計回りとして扱う。
-        // 平行移動は回転後の最小座標を0へ戻し、PrintLayoutの帯座標と一致させる。
-        PdfRotation::Clockwise90 => Matrix::new(
-            0.0,
-            scale,
-            -scale,
-            0.0,
-            bounds.y1 * scale,
-            -bounds.x0 * scale,
-        ),
-        PdfRotation::Clockwise270 => Matrix::new(
-            0.0,
-            -scale,
-            scale,
-            0.0,
-            -bounds.y0 * scale,
-            bounds.x1 * scale,
-        ),
-    };
-    let page_pixel_bounds = Rect::new(bounds.x0, bounds.y0, bounds.x1, bounds.y1)
-        .transform(&transform)
-        .round();
-    ensure!(
-        page_pixel_bounds.x0 <= page_pixel_bounds.x1
-            && page_pixel_bounds.y0 <= page_pixel_bounds.y1
-            && !page_pixel_bounds.is_empty(),
-        "MuPDF returned an empty rotated print page"
-    );
-    Ok((transform, page_pixel_bounds))
-}
-
 /// ページローカルのタイル要求を MuPDF のデバイス座標へ変換する。
 ///
 /// 最終的な交差判定では Rust のレイアウト計算と MuPDF の矩形丸めによる 1 ピクセルの端差を

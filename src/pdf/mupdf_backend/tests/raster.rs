@@ -1,11 +1,12 @@
 use mupdf::pdf::{PdfDocument, PdfObject};
 use mupdf::{Point, Size};
 
+use crate::pdf::print_layout::{PrintLayout, PrintableArea};
 use crate::pdf::test_support::write_blank_pdf;
 
 use super::super::tests::{tile_request, tile_request_with_spec};
 use super::{
-    MuPdfBackend, PageRect, PdfRotation, Rect, TileSpec, pixmap_samples_to_rgba, print_transform,
+    MuPdfBackend, PageRect, PdfRotation, Rect, TileSpec, pixmap_samples_to_rgba, tile_clip,
 };
 
 #[test]
@@ -32,7 +33,8 @@ fn print_transform_keeps_nonzero_page_corners_and_contiguous_strips() {
         PdfRotation::Clockwise90,
         PdfRotation::Clockwise270,
     ] {
-        let (transform, pixel_bounds) = print_transform(bounds, 2.0, rotation).unwrap();
+        let (transform, pixel_bounds) =
+            MuPdfBackend::print_transform(bounds, 2.0, rotation).unwrap();
         let transformed_bounds = Rect::new(bounds.x0, bounds.y0, bounds.x1, bounds.y1)
             .transform(&transform)
             .round();
@@ -66,6 +68,61 @@ fn print_transform_keeps_nonzero_page_corners_and_contiguous_strips() {
             strips.last().unwrap().pixel_y + strips.last().unwrap().pixel_height,
             layout.pixel_height
         );
+    }
+}
+
+#[test]
+fn print_layout_strips_match_mupdf_at_fractional_scale() {
+    let bounds = PageRect {
+        x0: 10.25,
+        y0: 20.25,
+        x1: 110.75,
+        y1: 220.75,
+    };
+    let printable_area = PrintableArea {
+        width: 3_201,
+        height: 4_000,
+    };
+    let byte_budget = 8 * 1_024 * 1_024;
+    for rotation in [
+        PdfRotation::None,
+        PdfRotation::Clockwise90,
+        PdfRotation::Clockwise270,
+    ] {
+        let layout = PrintLayout::fit_rotated(bounds, rotation, printable_area).unwrap();
+        assert_ne!(layout.scale.fract(), 0.0, "{rotation:?}");
+        let (_, pixel_bounds) =
+            MuPdfBackend::print_transform(bounds, layout.scale, rotation).unwrap();
+        assert_eq!(
+            (layout.pixel_width, layout.pixel_height),
+            (
+                pixel_bounds.x1.abs_diff(pixel_bounds.x0),
+                pixel_bounds.y1.abs_diff(pixel_bounds.y0),
+            ),
+            "{rotation:?}"
+        );
+
+        let strips = layout.strips(byte_budget).unwrap();
+        assert!(strips.len() > 1, "{rotation:?}");
+        assert!(strips.last().unwrap().pixel_height < strips[0].pixel_height);
+        let mut next_y = 0;
+        for strip in strips {
+            assert_eq!(strip.pixel_y, next_y, "{rotation:?}");
+            let spec = TileSpec {
+                pixel_x: 0,
+                pixel_y: strip.pixel_y,
+                pixel_width: layout.pixel_width,
+                pixel_height: strip.pixel_height,
+            };
+            let clip = tile_clip(pixel_bounds, spec).unwrap();
+            assert_eq!(clip.x0 - pixel_bounds.x0, spec.pixel_x as i32);
+            assert_eq!(clip.y0 - pixel_bounds.y0, spec.pixel_y as i32);
+            assert_eq!(clip.x1 - clip.x0, spec.pixel_width as i32);
+            assert_eq!(clip.y1 - clip.y0, spec.pixel_height as i32);
+            assert!(spec.pixel_width as usize * spec.pixel_height as usize * 4 <= byte_budget);
+            next_y += strip.pixel_height;
+        }
+        assert_eq!(next_y, layout.pixel_height, "{rotation:?}");
     }
 }
 
